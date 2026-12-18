@@ -1,0 +1,148 @@
+# VibePad
+
+> 把手机变成 Vibe Coding 的物理控制器：Android 双模控制器 App + Windows 离线语音服务。
+
+VibePad 由两块组成：
+
+- **Android App**（Kotlin + Jetpack Compose）：按住说话、自定义键位、光标/滚轮触控、实体音量键盲操，支持「局域网 WebSocket」与「纯蓝牙 HID」两种连接模式。
+- **Windows 端**（Python）：`pc-server/server.py` 是 WebSocket 语音服务（内置 SenseVoice int8 离线识别，识别后直接剪贴板粘贴上屏）；`pc-server/launcher/panel.py` 是快捷启动面板（一键启停服务、显示本机 IP、下载模型、托盘常驻）。
+
+## 功能一览
+
+### Android 端（v1.3.0）
+
+- **双模连接**
+  - **局域网 WebSocket 模式**：默认地址 `192.168.1.100:8765`（占位默认值，连不上就在 App 设置里改成电脑实际 IP），路径 `/ws`，2.2 秒断线自动重连，显示 RTT 延迟。
+  - **纯蓝牙 HID 模式**：基于 Android 原生 `BluetoothHidDevice` 复合键鼠描述符，电脑端零安装即可触发快捷键、滚轮、方向键，以及英文/符号逐字键入；内置 120 秒蓝牙可发现开关，可选实验性 Windows Alt-GBK 中文键入。
+- **双端离线 SenseVoice 语音引擎**（原地录音，无输入法弹窗）
+  - **电脑本地引擎**：手机按住说话，通过 `AudioRecord` 录 16kHz 单声道 16-bit PCM，松手推给 Windows `server.py`（`sherpa-onnx` CPU 离线跑 SenseVoice int8），识别后自动剪贴板无损粘贴上屏并回传文字预览。
+  - **手机本地引擎**：App 内集成 `sherpa-onnx` v2.0.4 Android AAR，设置页按需下载 SenseVoice int8 模型（约 228 MB，支持 `hf-mirror.com` 与 HuggingFace 官方源），端侧离线转写后只把纯文本传给电脑（局域网粘贴 / 蓝牙逐字键入英文符号）。
+  - **电脑热键兜底**：`Ctrl+Shift+D`、`Win+H`、`F13`。
+- **全自定义按键布局（4 键 / 6 键可切换）**
+  - 默认 6 键：`退格（长按连删）`、`空格`、`中英切换`（微软拼音 Left Shift，电脑端用 Win32 `keybd_event` 扫描码 `0x2A` 注入）、`新对话`、`停止回答（Esc）`、`切换模型（Ctrl+Shift+M）`。
+  - 设置页 13 种预设动作任绑每个槽位，另有 `采纳`、`回输入框`、`换行 Shift+Enter`、`Open Agent`、`开关边栏`、`语音开关 Ctrl+Shift+D`、`全选清空`；内置 4 套客户端预设（对话客户端 / Antigravity / Cursor / VS Code）。
+- **双向「光标与滚轮区」**：横向滑动发送左/右方向键微调光标，纵向滑动控制滚动，单次滑动自动锁定轴向。
+- **实体音量键盲操 + 后台保活**：前台接管音量键（按住音量下 = 按住说话，单按音量上 = 回车）；连接、蓝牙与端侧推理托管在 `VibeLinkService` 前台保活服务，`MainActivity` 配置了 `configChanges`，分屏/浮窗/退后台不断连。
+- **视觉规范**：纯黑 OLED 工业风（`#0A0A0A` 画布 / `#151516` 卡片 / `#2E63FF` 单主色 / 零 Emoji 等线宽矢量图标 / `tabular-nums` 等宽数字）。
+
+### Windows 端
+
+- `server.py`：WebSocket 服务（`0.0.0.0:8765`，`max_size=20MB`），内置 SenseVoice int8 离线识别（`sherpa-onnx` CPU，6 线程），单实例保护（命名互斥量 + 端口检查）。
+- `launcher/panel.py`：PyQt6 面板 —— 启动/停止服务、显示本机可用地址（可一键复制）、模型下载（进度/断点续传/失败换源）、实时日志、最小化到托盘（可单实例，再次打开只会唤起已有面板）。
+
+## 仓库结构
+
+```
+VibePad/
+├── app/                              # Android 工程（Kotlin + Jetpack Compose）
+├── gradle/  build.gradle.kts  settings.gradle.kts  gradle.properties
+├── download-aar.bat                  # 本地 Android Studio 构建前拉取 sherpa-onnx AAR
+├── .github/workflows/build-apk.yml   # 推送到 main 时自动云端构建 Debug APK
+├── pc-server/
+│   ├── server.py                     # Windows 语音服务（WebSocket + SenseVoice）
+│   ├── requirements.txt              # websockets / pyautogui / pyperclip / numpy / sherpa-onnx
+│   ├── start.bat                     # 直接启动 server.py
+│   └── launcher/                     # 快捷启动面板（PyQt6）
+│       ├── panel.py
+│       ├── requirements.txt          # PyQt6
+│       ├── start.bat                 # 首次运行自动建 venv、装依赖并启动面板
+│       └── assets/icon.ico
+└── README.md
+```
+
+## 架构
+
+```
+手机 App (Kotlin)
+   ├─ 按住说话：16kHz PCM ──ws://<PC_IP>:8765/ws──▶  pc-server：SenseVoice 离线识别 ──▶ 剪贴板粘贴上屏 + 回传文本
+   ├─ 文本 / 按键 / 滚动 / 光标 ───────────────────▶  pc-server：pyautogui 注入键鼠
+   └─ 蓝牙 HID 模式 ────────────────────────────────▶  Windows 原生蓝牙键鼠（电脑零安装）
+```
+
+## 下载与安装（Releases）
+
+到 [Releases](../../releases) 下载双端成品：
+
+| 文件 | 说明 |
+| --- | --- |
+| `VibePad-v1.3.0-android.apk` | 安卓安装包（Android 9+） |
+| `VibePad-PC-Launcher-v1.3.0.zip` | Windows 端：`VibePadPanel.exe` 快捷启动面板 + `pc-server` 源码 |
+
+### Android 端
+
+1. 下载 APK 装到 Android 9+ 手机（允许未知来源安装）。
+2. 打开 App，默认就是「局域网 WebSocket」模式。
+
+### Windows 端
+
+前置：Python 3.10+（安装时勾选 **Add python.exe to PATH**）。
+
+1. 解压 `VibePad-PC-Launcher-v1.3.0.zip`。
+2. 首次先双击 `pc-server\launcher\start.bat`：自动创建 `pc-server\.venv`、安装依赖并打开面板（只需一次）。
+3. 之后直接双击 `VibePadPanel.exe` 即可打开面板（可最小化到托盘，单实例）。
+4. 面板里点「启动服务」；「语音识别引擎」点「下载模型」（或首次启动服务时自动下载 228 MB 模型，走 hf-mirror）。
+5. 把面板上显示的地址（形如 `192.168.x.x:8765`，同网段的那个）填进手机 App 的局域网设置，点「连接桌面端」。
+
+不用面板也行：`pip install -r pc-server/requirements.txt` 后 `python pc-server/server.py`。
+
+## 使用说明
+
+### 局域网模式
+
+- 手机与电脑必须在同一局域网且能互通；面板会同时显示主地址和其他网卡地址，选跟手机同网段的那个。
+- 如果 Windows 防火墙弹窗，选「允许」，或手动为 Python 放行 8765 入站。
+- 语音：按住「按住说话」或音量下键 → 松手 → 电脑端识别并粘贴到当前光标处。
+
+### 蓝牙 HID 模式
+
+1. 手机系统蓝牙里和 Windows 完成配对（在 App 设置点「开启 120 秒可发现」更省事）。
+2. App 顶部切到「蓝牙 HID」，选已配对电脑，点「连接」。
+3. 电脑端无需安装任何软件；英文/符号可直接逐字键入（中文方案见 App 内说明与实验性开关）。
+
+### 实体音量键
+
+- 前台时：**按住音量下键 = 按住说话**，**单按音量上键 = 回车发送**。
+
+## 双端通信协议
+
+WebSocket：`ws://<PC_IP>:8765/ws`（`max_size = 20MB`）。消息为 JSON：
+
+| type | 方向 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| `ping` | 手机 → 电脑 | `ts` | 回复 `pong`（带 `ts`、`pc_asr_ready`） |
+| `hello` | 电脑 → 手机 | `pc_asr_ready` | 连接建立时发送 |
+| `text` | 手机 → 电脑 | `text`, `auto_enter` | 粘贴文本（可选回车） |
+| `audio_pcm` | 手机 → 电脑 | `pcm_b64`, `sample_rate`, `auto_enter` | 16kHz int16 PCM → PC SenseVoice 识别 → 回传 `transcript` |
+| `key` | 手机 → 电脑 | `action`, `preset` | `enter` / `accept` / `reject` / `focus` / `new_chat` / `ptt_down` / `ptt_up` / `backspace` / `space` / `toggle_cn_en` / `new_line` / `win_h_down` / `win_h_up` … |
+| `scroll` | 手机 → 电脑 | `delta` | 滚轮 |
+| `cursor` | 手机 → 电脑 | `dir`: `left` / `right` | 左右方向键 |
+
+## 构建
+
+### Android
+
+- **云端（推荐）**：push 到 `main` 分支 → GitHub Actions 自动下载 `sherpa-onnx-2.0.4.aar` → `gradle assembleDebug` → 在运行记录底部下载 `VibePad-v1.3-debug-apk` 工件（解压即 `app-debug.apk`）。
+- **本地**：Android Studio（Ladybug 或更新，JDK 17）打开本目录；先运行 `download-aar.bat`（下载 `app/libs/sherpa-onnx.aar`），再 `Build → Build Bundle(s) / APK(s) → Build APK(s)`。
+
+### Windows 端
+
+- 依赖：`pc-server/requirements.txt`（websockets / pyautogui / pyperclip / numpy / sherpa-onnx）与 `pc-server/launcher/requirements.txt`（PyQt6）。
+- 模型：首次启动自动下载到 `pc-server/models/sensevoice-int8/`（`tokens.txt` + `model.int8.onnx` ≈ 228 MB）；也可以用面板的「下载模型」按钮（支持断点续传）。
+- 也可以自己建环境：`uv venv .venv --python 3.11` + `uv pip install -r requirements.txt`。
+
+## 常见问题
+
+- **手机连不上**：先确认手机和电脑在同一局域网并能互通（看面板的「其他地址」里有没有同网段 IP）；再查 Windows 防火墙是否放行 8765 入站。
+- **服务好像开了好几个 / 端口被占**：`server.py` 自带单实例互斥（命名互斥量 + 端口检查），重复启动会直接退出；面板「停止服务」会按进程树结束。
+- **模型下载慢或失败**：默认走 `hf-mirror.com`，失败自动切 `huggingface.co`，支持断点续传；也可手动把 `tokens.txt` 与 `model.int8.onnx` 放进 `pc-server/models/sensevoice-int8/`。
+- **更新 App**：到 Releases 下载新 APK 覆盖安装（设置与模型会保留）。
+
+## 第三方与致谢
+
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) — 端侧/桌面离线语音识别框架（SenseVoice int8）
+- [SenseVoice](https://github.com/FunAudioLLM/SenseVoice) — 语音识别模型
+- OkHttp、Jetpack Compose、Kotlin、PyQt6
+
+## 许可
+
+[MIT](LICENSE)

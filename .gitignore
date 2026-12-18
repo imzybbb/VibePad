@@ -1,0 +1,28 @@
+# Android / Gradle
+*.iml
+.gradle
+/local.properties
+/.idea
+.DS_Store
+/build
+/app/build
+/app/libs/*.aar
+/captures
+.cxx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+pc-server/models/
+pc-server/server.log
+pc-server/server.pid
+pc-server/launcher/server.log
+pc-server/launcher/server.pid
+*.log
+*.pid
+
+# Build outputs — 发布走 GitHub Release，不进代码树
+*.apk
+*.exe
+dist/

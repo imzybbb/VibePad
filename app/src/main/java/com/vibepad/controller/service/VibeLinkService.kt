@@ -1,0 +1,614 @@
+package com.vibepad.controller.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import com.vibepad.controller.MainActivity
+import com.vibepad.controller.data.PrefsStore
+import com.vibepad.controller.hid.BluetoothHidController
+import com.vibepad.controller.hid.HidKeyCodes
+import com.vibepad.controller.model.ConnectionMode
+import com.vibepad.controller.model.DeckLayoutSize
+import com.vibepad.controller.model.HotkeyTarget
+import com.vibepad.controller.model.IdePreset
+import com.vibepad.controller.model.LinkStatus
+import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.VibeAction
+import com.vibepad.controller.model.VibeUiState
+import com.vibepad.controller.model.VoiceEngineMode
+import com.vibepad.controller.network.LanWebSocketClient
+import com.vibepad.controller.util.HapticEngine
+import com.vibepad.controller.voice.LocalSenseVoiceEngine
+import com.vibepad.controller.voice.PcmAudioRecorder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+class VibeLinkService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "vibepad_link_channel"
+        private const val NOTIF_ID = 1001
+        const val ACTION_STOP = "com.vibepad.controller.ACTION_STOP_SERVICE"
+
+        @Volatile
+        var instance: VibeLinkService? = null
+            private set
+
+        private val _uiState = MutableStateFlow(VibeUiState())
+        val uiState: StateFlow<VibeUiState> = _uiState
+
+        fun ensureStarted(context: Context) {
+            val intent = Intent(context, VibeLinkService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var prefs: PrefsStore
+    private lateinit var haptics: HapticEngine
+    private lateinit var hidController: BluetoothHidController
+    private lateinit var lanClient: LanWebSocketClient
+    private lateinit var localAsr: LocalSenseVoiceEngine
+    private lateinit var recorder: PcmAudioRecorder
+
+    private var pttTimerJob: Job? = null
+    private var pttStartedAtMs: Long = 0L
+    private var scrollAccumulator = 0
+    private var cursorAccumulator = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        prefs = PrefsStore(this)
+        haptics = HapticEngine(this)
+
+        _uiState.value = VibeUiState(
+            mode = prefs.mode,
+            lanHost = prefs.lanHost,
+            lanPort = prefs.lanPort,
+            voiceEngine = prefs.voiceEngine,
+            hotkeyTarget = prefs.hotkeyTarget,
+            hidExperimentalGbk = prefs.hidExperimentalGbk,
+            modelMirror = prefs.modelMirror,
+            idePreset = prefs.idePreset,
+            deckLayoutSize = prefs.deckLayoutSize,
+            customSlots = prefs.customSlots,
+            volumeKeyHijack = prefs.volumeKeyHijack,
+            autoEnterAfterVoice = prefs.autoEnterAfterVoice,
+            keepScreenOn = prefs.keepScreenOn,
+            lastCrashLog = prefs.lastCrashLog
+        )
+
+        createNotificationChannel()
+        promoteToForeground("待机 · 双模控制器保活中")
+
+        hidController = BluetoothHidController(this) { registered, status, deviceName, diag, notice ->
+            _uiState.update {
+                it.copy(
+                    btRegistered = registered,
+                    btStatus = status,
+                    btConnectedDeviceName = deviceName,
+                    btDiagnostic = diag,
+                    statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
+                )
+            }
+            updateNotification()
+        }
+
+        lanClient = LanWebSocketClient(
+            onStatusChanged = { status, latencyMs, pcAsrReady, notice ->
+                _uiState.update {
+                    it.copy(
+                        lanStatus = status,
+                        lanLatencyMs = latencyMs ?: if (status == LinkStatus.CONNECTED) it.lanLatencyMs else null,
+                        pcAsrReady = pcAsrReady ?: if (status == LinkStatus.CONNECTED) it.pcAsrReady else false,
+                        statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
+                    )
+                }
+                updateNotification()
+            },
+            onRemoteTranscript = { text ->
+                _uiState.update {
+                    it.copy(
+                        isTranscribing = false,
+                        transcriptPreview = text,
+                        actionCount = it.actionCount + 1,
+                        statusNotice = "电脑端识别并已粘贴上屏"
+                    )
+                }
+            }
+        )
+
+        localAsr = LocalSenseVoiceEngine(this) { event ->
+            _uiState.update {
+                it.copy(
+                    modelState = event.state,
+                    modelProgress = event.progress,
+                    modelDownloadedMb = event.downloadedMb,
+                    modelTotalMb = event.totalMb,
+                    modelStatusText = event.message
+                )
+            }
+        }
+        localAsr.refreshInitialState()
+
+        recorder = PcmAudioRecorder { rms ->
+            _uiState.update { state ->
+                if (state.isPttActive) state.copy(audioLevel = rms) else state
+            }
+        }
+
+        if (prefs.lanAutoConnect && prefs.lanHost.isNotBlank()) {
+            lanClient.connect(prefs.lanHost, prefs.lanPort)
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    fun initBluetooth() {
+        hidController.start()
+        refreshBondedHosts()
+    }
+
+    fun refreshBondedHosts() {
+        _uiState.update { it.copy(bondedHosts = hidController.getBondedHosts()) }
+    }
+
+    fun switchMode(newMode: ConnectionMode) {
+        if (_uiState.value.isPttActive) handlePttUp()
+        prefs.mode = newMode
+        _uiState.update { it.copy(mode = newMode, statusNotice = "") }
+        if (newMode == ConnectionMode.BLUETOOTH_HID) {
+            initBluetooth()
+        }
+        updateNotification()
+    }
+
+    fun connectBtHost(address: String) = hidController.connectHost(address)
+
+    fun disconnectBt() = hidController.disconnectHost()
+
+    fun connectLan(host: String, port: Int) {
+        prefs.lanHost = host
+        prefs.lanPort = port
+        prefs.lanAutoConnect = true
+        _uiState.update { it.copy(lanHost = host, lanPort = port) }
+        lanClient.connect(host, port)
+    }
+
+    fun disconnectLan() {
+        prefs.lanAutoConnect = false
+        lanClient.disconnect()
+    }
+
+    fun setVoiceEngine(engine: VoiceEngineMode) {
+        prefs.voiceEngine = engine
+        _uiState.update { it.copy(voiceEngine = engine) }
+    }
+
+    fun setHotkeyTarget(target: HotkeyTarget) {
+        prefs.hotkeyTarget = target
+        _uiState.update { it.copy(hotkeyTarget = target) }
+    }
+
+    fun setHidExperimentalGbk(enabled: Boolean) {
+        prefs.hidExperimentalGbk = enabled
+        _uiState.update { it.copy(hidExperimentalGbk = enabled) }
+    }
+
+    fun setModelMirror(mirror: ModelMirror) {
+        prefs.modelMirror = mirror
+        _uiState.update { it.copy(modelMirror = mirror) }
+    }
+
+    fun startModelDownload() = localAsr.downloadModelAsync(_uiState.value.modelMirror)
+
+    fun cancelModelDownload() = localAsr.cancelDownload()
+
+    fun deleteLocalModel() = localAsr.deleteModel()
+
+    fun setIdePreset(preset: IdePreset) {
+        prefs.idePreset = preset
+        _uiState.update { it.copy(idePreset = preset) }
+    }
+
+    fun setDeckLayoutSize(size: DeckLayoutSize) {
+        prefs.deckLayoutSize = size
+        _uiState.update { it.copy(deckLayoutSize = size) }
+    }
+
+    fun updateCustomSlot(index: Int, action: VibeAction) {
+        val current = _uiState.value.customSlots.toMutableList()
+        if (index !in current.indices) return
+        current[index] = action
+        prefs.customSlots = current
+        _uiState.update { it.copy(customSlots = current) }
+    }
+
+    fun resetCustomSlots() {
+        prefs.customSlots = VibeAction.DEFAULT_SLOTS
+        _uiState.update { it.copy(customSlots = VibeAction.DEFAULT_SLOTS) }
+    }
+
+    fun setVolumeHijack(enabled: Boolean) {
+        prefs.volumeKeyHijack = enabled
+        _uiState.update { it.copy(volumeKeyHijack = enabled) }
+    }
+
+    fun setAutoEnter(enabled: Boolean) {
+        prefs.autoEnterAfterVoice = enabled
+        _uiState.update { it.copy(autoEnterAfterVoice = enabled) }
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        prefs.keepScreenOn = enabled
+        _uiState.update { it.copy(keepScreenOn = enabled) }
+    }
+
+    fun refreshCrashLog() {
+        _uiState.update { it.copy(lastCrashLog = prefs.lastCrashLog) }
+    }
+
+    fun clearCrashLog() {
+        prefs.lastCrashLog = ""
+        _uiState.update { it.copy(lastCrashLog = "") }
+    }
+
+    fun triggerAction(action: VibeAction, isRepeat: Boolean = false) {
+        val state = _uiState.value
+        when {
+            isRepeat -> haptics.scrollTick()
+            action == VibeAction.REJECT -> haptics.reject()
+            else -> haptics.confirm()
+        }
+
+        val ok = when (state.mode) {
+            ConnectionMode.BLUETOOTH_HID -> {
+                val seq = HidKeyCodes.mapActionSequence(action, state.idePreset)
+                hidController.sendKeySequence(seq)
+            }
+            ConnectionMode.LAN_WS -> lanClient.sendAction(action, state.idePreset)
+        }
+
+        _uiState.update {
+            it.copy(
+                actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                statusNotice = if (ok) {
+                    "已执行：${action.label}"
+                } else {
+                    if (state.mode == ConnectionMode.BLUETOOTH_HID) "请先连接已配对蓝牙主机" else "请先连接局域网桌面服务"
+                }
+            )
+        }
+    }
+
+    fun handleScrollStep(delta: Int) {
+        haptics.scrollTick()
+        val state = _uiState.value
+        when (state.mode) {
+            ConnectionMode.BLUETOOTH_HID -> hidController.sendScroll(delta)
+            ConnectionMode.LAN_WS -> lanClient.sendScroll(delta)
+        }
+        scrollAccumulator += delta
+        cursorAccumulator = 0
+        _uiState.update {
+            it.copy(touchStripTelemetry = String.format(Locale.US, "滚动 %+d", scrollAccumulator))
+        }
+    }
+
+    fun handleCursorStep(direction: Int) {
+        haptics.cursorTick()
+        val state = _uiState.value
+        when (state.mode) {
+            ConnectionMode.BLUETOOTH_HID -> hidController.sendCursorStep(direction)
+            ConnectionMode.LAN_WS -> lanClient.sendCursorStep(direction)
+        }
+        cursorAccumulator += if (direction >= 0) 1 else -1
+        scrollAccumulator = 0
+        val arrow = if (direction >= 0) "→" else "←"
+        _uiState.update {
+            it.copy(touchStripTelemetry = String.format(Locale.US, "光标 %s %+d", arrow, cursorAccumulator))
+        }
+    }
+
+    fun handlePttDown(hasMicPermission: Boolean): Boolean {
+        val state = _uiState.value
+        if (state.isPttActive || state.isTranscribing) return false
+
+        val needsMic = when {
+            state.voiceEngine == VoiceEngineMode.PC_HOTKEY -> false
+            state.mode == ConnectionMode.BLUETOOTH_HID && state.voiceEngine == VoiceEngineMode.PC_LOCAL -> false
+            else -> true
+        }
+
+        if (needsMic && !hasMicPermission) {
+            _uiState.update { it.copy(statusNotice = "请授予麦克风权限后再按住说话") }
+            return false
+        }
+
+        if (state.voiceEngine == VoiceEngineMode.PHONE_LOCAL && !localAsr.isModelDownloaded()) {
+            _uiState.update { it.copy(statusNotice = "手机本地模型尚未下载，请点右上角设置下载（约 228 MB）") }
+            return false
+        }
+
+        if (state.mode == ConnectionMode.BLUETOOTH_HID && state.voiceEngine == VoiceEngineMode.PC_LOCAL) {
+            _uiState.update { it.copy(statusNotice = "蓝牙模式无法传音频给电脑，请在设置切到「手机本地引擎」或「电脑热键」") }
+            return false
+        }
+
+        haptics.pttDown()
+        pttStartedAtMs = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                isPttActive = true,
+                pttDurationMs = 0L,
+                audioLevel = 0.25f,
+                transcriptPreview = ""
+            )
+        }
+        startPttTimer(syntheticPulse = !needsMic)
+
+        if (needsMic) {
+            val started = recorder.start()
+            if (!started) {
+                pttTimerJob?.cancel()
+                _uiState.update {
+                    it.copy(isPttActive = false, audioLevel = 0f, statusNotice = "无法打开手机麦克风，请检查录音权限")
+                }
+                return false
+            }
+        } else {
+            sendHotkeyDown(state)
+        }
+        return true
+    }
+
+    fun handlePttUp() {
+        val state = _uiState.value
+        if (!state.isPttActive) return
+
+        haptics.pttUp()
+        pttTimerJob?.cancel()
+        _uiState.update { it.copy(isPttActive = false, audioLevel = 0f) }
+
+        val usedMic = when {
+            state.voiceEngine == VoiceEngineMode.PC_HOTKEY -> false
+            state.mode == ConnectionMode.BLUETOOTH_HID && state.voiceEngine == VoiceEngineMode.PC_LOCAL -> false
+            else -> true
+        }
+
+        if (!usedMic) {
+            sendHotkeyUp(state)
+            return
+        }
+
+        val audio = recorder.stop()
+        if (audio.floatSamples.size < PcmAudioRecorder.SAMPLE_RATE / 4) {
+            _uiState.update { it.copy(statusNotice = "说话时间过短") }
+            return
+        }
+
+        when (state.voiceEngine) {
+            VoiceEngineMode.PHONE_LOCAL -> {
+                _uiState.update { it.copy(isTranscribing = true, statusNotice = "手机端 SenseVoice 识别中") }
+                scope.launch(Dispatchers.Default) {
+                    val t0 = System.currentTimeMillis()
+                    val text = localAsr.transcribe(audio.floatSamples, audio.sampleRate)
+                    val costMs = System.currentTimeMillis() - t0
+                    scope.launch(Dispatchers.Main.immediate) {
+                        handleLocalTranscript(text, costMs)
+                    }
+                }
+            }
+            VoiceEngineMode.PC_LOCAL -> {
+                _uiState.update { it.copy(isTranscribing = true, statusNotice = "音频已发送至电脑端识别") }
+                val ok = lanClient.sendPcmAudio(audio.pcm16LeBytes, audio.sampleRate, state.autoEnterAfterVoice)
+                if (!ok) {
+                    _uiState.update {
+                        it.copy(isTranscribing = false, statusNotice = "局域网未连接，无法发送音频给电脑")
+                    }
+                }
+            }
+            VoiceEngineMode.PC_HOTKEY -> Unit
+        }
+    }
+
+    private fun handleLocalTranscript(text: String, costMs: Long) {
+        val state = _uiState.value
+        if (text.isBlank()) {
+            _uiState.update { it.copy(isTranscribing = false, statusNotice = "未识别到有效语音") }
+            return
+        }
+
+        _uiState.update { it.copy(isTranscribing = false, transcriptPreview = text) }
+
+        when (state.mode) {
+            ConnectionMode.LAN_WS -> {
+                val sent = lanClient.sendText(text, state.autoEnterAfterVoice)
+                _uiState.update {
+                    it.copy(
+                        actionCount = if (sent) it.actionCount + 1 else it.actionCount,
+                        statusNotice = if (sent) "端侧识别 ${costMs} ms · 已粘贴上屏" else "端侧识别完成（局域网未连接）"
+                    )
+                }
+            }
+            ConnectionMode.BLUETOOTH_HID -> {
+                copyToPhoneClipboard(text)
+                if (state.btStatus != LinkStatus.CONNECTED) {
+                    _uiState.update { it.copy(statusNotice = "端侧识别 ${costMs} ms（蓝牙未连接，已复制）") }
+                    return
+                }
+                hidController.typeTextAsync(
+                    text = text,
+                    autoEnter = state.autoEnterAfterVoice,
+                    experimentalGbk = state.hidExperimentalGbk
+                ) { res ->
+                    val notice = when {
+                        res.skippedNonAscii == 0 -> "端侧识别 ${costMs} ms · 蓝牙已键入 ${res.typedCount} 字符"
+                        res.typedCount > 0 -> "蓝牙已键入 ${res.typedCount} 个英文字符，${res.skippedNonAscii} 个中文已留预览"
+                        else -> "识别完成（${costMs} ms）· 纯蓝牙 HID 仅支持英文/符号键入"
+                    }
+                    _uiState.update {
+                        it.copy(actionCount = it.actionCount + 1, statusNotice = notice)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendHotkeyDown(state: VibeUiState) {
+        when (state.mode) {
+            ConnectionMode.BLUETOOTH_HID -> {
+                val ok = when (state.hotkeyTarget) {
+                    HotkeyTarget.CTRL_SHIFT_D -> hidController.sendKeyTap(HidKeyCodes.MOD_CTRL_SHIFT, HidKeyCodes.KEY_D)
+                    HotkeyTarget.WIN_H -> hidController.sendKeyTap(HidKeyCodes.MOD_LEFT_GUI, HidKeyCodes.KEY_H)
+                    HotkeyTarget.F13 -> hidController.sendKeyDown(HidKeyCodes.MOD_NONE, HidKeyCodes.KEY_F13)
+                }
+                if (!ok) _uiState.update { it.copy(statusNotice = "蓝牙未连接") }
+            }
+            ConnectionMode.LAN_WS -> {
+                val ok = lanClient.sendHotkeyPtt(state.hotkeyTarget, pressed = true)
+                if (!ok) _uiState.update { it.copy(statusNotice = "局域网未连接") }
+            }
+        }
+    }
+
+    private fun sendHotkeyUp(state: VibeUiState) {
+        when (state.mode) {
+            ConnectionMode.BLUETOOTH_HID -> {
+                when (state.hotkeyTarget) {
+                    HotkeyTarget.CTRL_SHIFT_D -> hidController.sendKeyTap(HidKeyCodes.MOD_CTRL_SHIFT, HidKeyCodes.KEY_D)
+                    HotkeyTarget.WIN_H -> hidController.sendKeyTap(HidKeyCodes.MOD_LEFT_GUI, HidKeyCodes.KEY_H)
+                    HotkeyTarget.F13 -> hidController.sendKeyRelease()
+                }
+            }
+            ConnectionMode.LAN_WS -> {
+                lanClient.sendHotkeyPtt(state.hotkeyTarget, pressed = false)
+            }
+        }
+    }
+
+    private fun startPttTimer(syntheticPulse: Boolean) {
+        pttTimerJob?.cancel()
+        pttTimerJob = scope.launch {
+            while (isActive) {
+                val elapsed = System.currentTimeMillis() - pttStartedAtMs
+                _uiState.update { state ->
+                    val pulse = if (syntheticPulse) {
+                        val phase = ((elapsed / 120L) % 6L).toInt()
+                        0.3f + (if (phase <= 3) phase else 6 - phase) * 0.16f
+                    } else {
+                        state.audioLevel
+                    }
+                    state.copy(pttDurationMs = elapsed, audioLevel = pulse)
+                }
+                delay(80L)
+            }
+        }
+    }
+
+    private fun copyToPhoneClipboard(text: String) {
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("VibePad", text))
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "VibePad 连接保活",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "保持局域网与蓝牙控制器在分屏和后台时不断连"
+                setShowBadge(false)
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(subtitle: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, VibeLinkService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("VibePad 后台保活中")
+            .setContentText(subtitle)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "停止保活", stopIntent)
+            .build()
+    }
+
+    private fun promoteToForeground(subtitle: String) {
+        val notification = buildNotification(subtitle)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun updateNotification() {
+        val state = _uiState.value
+        val text = "${state.mode.label} · ${state.activeTargetLabel}"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(NOTIF_ID, buildNotification(text))
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        instance = null
+        pttTimerJob?.cancel()
+        scope.cancel()
+        localAsr.release()
+        hidController.release()
+        lanClient.shutdown()
+    }
+}
