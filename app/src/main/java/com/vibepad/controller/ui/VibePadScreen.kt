@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +52,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.vibepad.controller.model.ActionDotKind
 import com.vibepad.controller.model.ConnectionMode
+import com.vibepad.controller.model.AgentAlert
 import com.vibepad.controller.model.DeckLayoutSize
+import com.vibepad.controller.model.DeckPage
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
 import com.vibepad.controller.model.PromptMacro
@@ -85,6 +88,8 @@ fun VibePadScreen(
     onPttBranchShift: () -> Unit,
     onScrollStep: (Int) -> Unit,
     onCursorStep: (Int) -> Unit,
+    onDismissAlert: () -> Unit,
+    onOpenImageTransfer: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -100,10 +105,16 @@ fun VibePadScreen(
         TopHeaderBar(
             mode = state.mode,
             hasHistory = state.voiceHistory.isNotEmpty(),
+            isSendingImage = state.isSendingImage,
             onModeChange = onModeChange,
+            onOpenImageTransfer = onOpenImageTransfer,
             onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings
         )
+
+        state.activeAlert?.let { alert ->
+            AgentAlertBanner(alert = alert, onDismiss = onDismissAlert)
+        }
 
         StatusDeckCard(
             state = state,
@@ -140,7 +151,9 @@ fun VibePadScreen(
 private fun TopHeaderBar(
     mode: ConnectionMode,
     hasHistory: Boolean,
+    isSendingImage: Boolean,
     onModeChange: (ConnectionMode) -> Unit,
+    onOpenImageTransfer: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -151,11 +164,11 @@ private fun TopHeaderBar(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(26.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(VibeColors.SurfaceL1)
                     .border(1.dp, VibeColors.Hairline, RoundedCornerShape(8.dp)),
@@ -163,7 +176,7 @@ private fun TopHeaderBar(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
                         .background(VibeColors.Accent)
                 )
@@ -192,7 +205,7 @@ private fun TopHeaderBar(
                         .clip(CircleShape)
                         .background(bg)
                         .clickable { onModeChange(item) }
-                        .padding(horizontal = 10.dp),
+                        .padding(horizontal = 9.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -205,7 +218,24 @@ private fun TopHeaderBar(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (mode == ConnectionMode.LAN_WS) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(VibeRadius.Control))
+                        .background(if (isSendingImage) VibeColors.AccentSurface else VibeColors.SurfaceL1)
+                        .clickable(onClick = onOpenImageTransfer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = VibeIcons.Camera,
+                        contentDescription = "传图直贴",
+                        tint = if (isSendingImage) VibeColors.Accent else VibeColors.TextSecondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(34.dp)
@@ -237,6 +267,59 @@ private fun TopHeaderBar(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun AgentAlertBanner(
+    alert: AgentAlert,
+    onDismiss: () -> Unit
+) {
+    val accentColor = if (alert.level == "attention") VibeColors.SemanticWarning else VibeColors.Accent
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(VibeRadius.Key))
+            .background(VibeColors.SurfaceL1)
+            .border(1.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(VibeRadius.Key))
+            .clickable(onClick = onDismiss)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = VibeIcons.Bell,
+                contentDescription = "Agent 提醒",
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = alert.title,
+                    style = VibeTypography.CardTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (alert.body.isNotBlank()) {
+                    Text(
+                        text = alert.body,
+                        style = VibeTypography.MicroLabel.copy(color = VibeColors.TextSecondary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = "知道了",
+            style = VibeTypography.MicroLabel.copy(color = accentColor)
+        )
     }
 }
 
@@ -287,6 +370,10 @@ private fun StatusDeckCard(
             Spacer(modifier = Modifier.width(VibeSpacing.Tight))
 
             val telemetry = when {
+                state.mode == ConnectionMode.LAN_WS && state.pcActiveApp.isNotBlank() && state.lanLatencyMs != null ->
+                    "${state.pcActiveApp} · ${state.lanLatencyMs} ms"
+                state.mode == ConnectionMode.LAN_WS && state.pcActiveApp.isNotBlank() ->
+                    state.pcActiveApp
                 state.mode == ConnectionMode.LAN_WS && state.lanLatencyMs != null ->
                     "${state.lanLatencyMs} ms"
                 else ->
@@ -298,7 +385,7 @@ private fun StatusDeckCard(
         val subline = when {
             state.transcriptPreview.isNotBlank() -> state.transcriptPreview
             state.statusNotice.isNotBlank() -> state.statusNotice
-            state.volumeKeyHijack -> "音量下键按住说话 · 音量上键发送 · 按键区可左右翻页"
+            state.volumeKeyHijack -> if (state.visibleDeckPages.size > 1) "音量下键说话 · 上键发送 · 按键区可左右翻页" else "实体音量键已接管：下键按住说话 · 上键发送"
             else -> "点击此处配置连接、语音引擎、自定义按键与短语宏"
         }
         Text(
@@ -319,9 +406,33 @@ private fun MultiPageDeckPager(
     onPromptMacroTrigger: (PromptMacro) -> Unit,
     onTerminalActionTrigger: (TerminalAction) -> Unit
 ) {
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val pages = state.visibleDeckPages
+    if (pages.size <= 1) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(206.dp)
+        ) {
+            CustomActionGrid(
+                slots = state.activeSlots,
+                preset = state.idePreset,
+                compact = state.deckLayoutSize == DeckLayoutSize.SIX,
+                onActionTrigger = onActionTrigger
+            )
+        }
+        return
+    }
+
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { pages.size })
     val scope = rememberCoroutineScope()
-    val pageLabels = listOf("自定义键", "Prompt 宏", "终端与 Git")
+
+    LaunchedEffect(state.requestedDeckPageSeq, pages) {
+        val target = state.requestedDeckPage ?: return@LaunchedEffect
+        val idx = pages.indexOf(target)
+        if (idx >= 0 && idx != pagerState.currentPage) {
+            pagerState.animateScrollToPage(idx)
+        }
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
         HorizontalPager(
@@ -330,31 +441,30 @@ private fun MultiPageDeckPager(
                 .fillMaxWidth()
                 .height(206.dp),
             pageSpacing = VibeSpacing.Compact
-        ) { page ->
-            when (page) {
-                0 -> CustomActionGrid(
+        ) { pageIdx ->
+            when (pages.getOrElse(pageIdx) { DeckPage.CUSTOM }) {
+                DeckPage.CUSTOM -> CustomActionGrid(
                     slots = state.activeSlots,
                     preset = state.idePreset,
                     compact = state.deckLayoutSize == DeckLayoutSize.SIX,
                     onActionTrigger = onActionTrigger
                 )
-                1 -> PromptMacroGrid(
+                DeckPage.PROMPT -> PromptMacroGrid(
                     macros = state.promptMacros,
                     onTrigger = onPromptMacroTrigger
                 )
-                else -> TerminalActionGrid(
+                DeckPage.TERMINAL -> TerminalActionGrid(
                     onTrigger = onTerminalActionTrigger
                 )
             }
         }
 
-        // Minimalist page indicator tabs (0 emoji, single accent highlight)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            pageLabels.forEachIndexed { idx, label ->
+            pages.forEachIndexed { idx, page ->
                 val active = pagerState.currentPage == idx
                 Row(
                     modifier = Modifier
@@ -371,7 +481,7 @@ private fun MultiPageDeckPager(
                             .background(if (active) VibeColors.Accent else VibeColors.HandleGray)
                     )
                     Text(
-                        text = label,
+                        text = page.label,
                         style = VibeTypography.MicroLabel.copy(
                             color = if (active) VibeColors.TextPrimary else VibeColors.TextTertiary
                         )

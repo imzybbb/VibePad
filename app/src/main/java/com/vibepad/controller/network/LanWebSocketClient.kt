@@ -23,7 +23,14 @@ class LanWebSocketClient(
         pcAsrReady: Boolean?,
         notice: String
     ) -> Unit,
-    private val onRemoteTranscript: (String) -> Unit
+    private val onRemoteTranscript: (String) -> Unit,
+    private val onWindowContext: (
+        appName: String,
+        contextType: String,
+        suggestedPreset: String?,
+        suggestedPage: String?
+    ) -> Unit,
+    private val onAgentAlert: (title: String, body: String, level: String) -> Unit
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(4, TimeUnit.SECONDS)
@@ -98,6 +105,19 @@ class LanWebSocketClient(
                             if (result.isNotBlank()) {
                                 mainHandler.post { onRemoteTranscript(result) }
                             }
+                        }
+                        "window_context" -> {
+                            val app = obj.optString("app", "")
+                            val ctx = obj.optString("context", "")
+                            val preset = obj.optString("suggested_preset", "").ifBlank { null }
+                            val page = obj.optString("suggested_page", "").ifBlank { null }
+                            mainHandler.post { onWindowContext(app, ctx, preset, page) }
+                        }
+                        "agent_alert" -> {
+                            val title = obj.optString("title", "Agent 通知").ifBlank { "Agent 通知" }
+                            val body = obj.optString("body", "任务已完成")
+                            val level = obj.optString("level", "done")
+                            mainHandler.post { onAgentAlert(title, body, level) }
                         }
                         "ack" -> {
                             val msg = obj.optString("message", "")
@@ -195,6 +215,17 @@ class LanWebSocketClient(
             put("type", "audio_pcm")
             put("sample_rate", sampleRate)
             put("pcm_b64", encoded)
+            put("auto_enter", autoEnter)
+        })
+    }
+
+    fun sendImage(jpegBytes: ByteArray, autoEnter: Boolean): Boolean {
+        if (jpegBytes.isEmpty()) return false
+        val encoded = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        return sendJson(JSONObject().apply {
+            put("type", "image_paste")
+            put("mime", "image/jpeg")
+            put("data_b64", encoded)
             put("auto_enter", autoEnter)
         })
     }

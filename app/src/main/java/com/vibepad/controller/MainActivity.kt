@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -19,15 +20,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.vibepad.controller.model.PttGestureBranch
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.service.VibeLinkService
 import com.vibepad.controller.ui.HistoryBottomSheet
+import com.vibepad.controller.ui.ImageTransferBottomSheet
 import com.vibepad.controller.ui.SettingsBottomSheet
 import com.vibepad.controller.ui.VibePadScreen
 import com.vibepad.controller.util.CrashLogger
+import java.io.File
 
 class MainActivity : ComponentActivity() {
+
+    private var pendingCameraUri: Uri? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -43,6 +49,24 @@ class MainActivity : ComponentActivity() {
         VibeLinkService.instance?.refreshBondedHosts()
     }
 
+    private val takePictureLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        if (success && uri != null) {
+            VibeLinkService.instance?.sendImageFromUri(uri)
+        }
+    }
+
+    private val pickImageLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            VibeLinkService.instance?.sendImageFromUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashLogger.install(this)
@@ -53,6 +77,7 @@ class MainActivity : ComponentActivity() {
             val state by VibeLinkService.uiState.collectAsState()
             var showSettings by remember { mutableStateOf(false) }
             var showHistory by remember { mutableStateOf(false) }
+            var showImageSheet by remember { mutableStateOf(false) }
 
             LaunchedEffect(state.keepScreenOn) {
                 applyKeepScreenOn(state.keepScreenOn)
@@ -89,6 +114,10 @@ class MainActivity : ComponentActivity() {
                 onCursorStep = { dir ->
                     VibeLinkService.instance?.handleCursorStep(dir)
                 },
+                onDismissAlert = {
+                    VibeLinkService.instance?.dismissAlert()
+                },
+                onOpenImageTransfer = { showImageSheet = true },
                 onOpenHistory = { showHistory = true },
                 onOpenSettings = {
                     VibeLinkService.instance?.refreshBondedHosts()
@@ -96,6 +125,24 @@ class MainActivity : ComponentActivity() {
                     showSettings = true
                 }
             )
+
+            if (showImageSheet) {
+                ImageTransferBottomSheet(
+                    state = state,
+                    onDismiss = { showImageSheet = false },
+                    onCapturePhoto = {
+                        showImageSheet = false
+                        launchCameraCapture()
+                    },
+                    onPickGallery = {
+                        showImageSheet = false
+                        runCatching { pickImageLauncher.launch("image/*") }
+                    },
+                    onImageAutoEnterChange = { enabled ->
+                        VibeLinkService.instance?.setImageAutoEnter(enabled)
+                    }
+                )
+            }
 
             if (showHistory) {
                 HistoryBottomSheet(
@@ -128,6 +175,10 @@ class MainActivity : ComponentActivity() {
                     onDeleteModel = { VibeLinkService.instance?.deleteLocalModel() },
                     onIdePresetChange = { preset -> VibeLinkService.instance?.setIdePreset(preset) },
                     onDeckLayoutSizeChange = { size -> VibeLinkService.instance?.setDeckLayoutSize(size) },
+                    onShowPromptPageChange = { enabled -> VibeLinkService.instance?.setShowPromptPage(enabled) },
+                    onShowTerminalPageChange = { enabled -> VibeLinkService.instance?.setShowTerminalPage(enabled) },
+                    onWindowAwareChange = { enabled -> VibeLinkService.instance?.setWindowAwareEnabled(enabled) },
+                    onAgentAlertChange = { enabled -> VibeLinkService.instance?.setAgentAlertEnabled(enabled) },
                     onCustomSlotChange = { idx, act -> VibeLinkService.instance?.updateCustomSlot(idx, act) },
                     onResetCustomSlots = { VibeLinkService.instance?.resetCustomSlots() },
                     onPromptMacroChange = { idx, macro -> VibeLinkService.instance?.updatePromptMacro(idx, macro) },
@@ -171,6 +222,16 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    private fun launchCameraCapture() {
+        runCatching {
+            val dir = File(cacheDir, "captures").apply { mkdirs() }
+            val photoFile = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", photoFile)
+            pendingCameraUri = uri
+            takePictureLauncher.launch(uri)
+        }
     }
 
     @SuppressLint("MissingPermission")

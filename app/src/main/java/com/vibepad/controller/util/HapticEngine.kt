@@ -30,6 +30,17 @@ class HapticEngine(context: Context) {
         }
     }
 
+
+    fun agentAlert() {
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        val timings = longArrayOf(0L, 65L, 70L, 65L, 70L, 110L)
+        val amps = intArrayOf(0, 220, 0, 220, 0, 255)
+        runCatching {
+            v.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
+        }
+    }
+
     fun scrollTick() = oneShot(6L, 65)
 
     fun cursorTick() = oneShot(8L, 85)

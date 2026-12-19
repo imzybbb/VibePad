@@ -369,6 +369,72 @@ object VibeIcons {
         }
     }
 
+
+    val Camera: ImageVector by lazy {
+        icon("Camera") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 7f)
+                horizontalLineTo(7f)
+                lineTo(9f, 4f)
+                horizontalLineTo(15f)
+                lineTo(17f, 7f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 7f, 22f, 7.9f, 22f, 9f)
+                verticalLineTo(18f)
+                curveTo(22f, 19.1f, 21.1f, 20f, 20f, 20f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 20f, 2f, 19.1f, 2f, 18f)
+                verticalLineTo(9f)
+                curveTo(2f, 7.9f, 2.9f, 7f, 4f, 7f)
+                close()
+                moveTo(12f, 10f)
+                curveTo(13.93f, 10f, 15.5f, 11.57f, 15.5f, 13.5f)
+                curveTo(15.5f, 15.43f, 13.93f, 17f, 12f, 17f)
+                curveTo(10.07f, 17f, 8.5f, 15.43f, 8.5f, 13.5f)
+                curveTo(8.5f, 11.57f, 10.07f, 10f, 12f, 10f)
+                close()
+            }
+        }
+    }
+
+    val Photo: ImageVector by lazy {
+        icon("Photo") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(5f, 4f)
+                horizontalLineTo(19f)
+                curveTo(20.1f, 4f, 21f, 4.9f, 21f, 6f)
+                verticalLineTo(18f)
+                curveTo(21f, 19.1f, 20.1f, 20f, 19f, 20f)
+                horizontalLineTo(5f)
+                curveTo(3.9f, 20f, 3f, 19.1f, 3f, 18f)
+                verticalLineTo(6f)
+                curveTo(3f, 4.9f, 3.9f, 4f, 5f, 4f)
+                close()
+                moveTo(3f, 16f)
+                lineTo(8.5f, 11f)
+                lineTo(13.5f, 15.5f)
+                lineTo(16.5f, 12.5f)
+                lineTo(21f, 17f)
+            }
+        }
+    }
+
+    val Bell: ImageVector by lazy {
+        icon("Bell") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(18f, 8f)
+                curveTo(18f, 4.69f, 15.31f, 2f, 12f, 2f)
+                curveTo(8.69f, 2f, 6f, 4.69f, 6f, 8f)
+                curveTo(6f, 15f, 3f, 17f, 3f, 17f)
+                horizontalLineTo(21f)
+                curveTo(21f, 17f, 18f, 15f, 18f, 8f)
+                moveTo(13.73f, 21f)
+                curveTo(13.24f, 21.85f, 12.16f, 22.14f, 11.31f, 21.65f)
+                curveTo(10.89f, 21.41f, 10.55f, 21.06f, 10.27f, 21f)
+            }
+        }
+    }
+
     private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

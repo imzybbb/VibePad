@@ -85,6 +85,10 @@ fun SettingsBottomSheet(
     onDeleteModel: () -> Unit,
     onIdePresetChange: (IdePreset) -> Unit,
     onDeckLayoutSizeChange: (DeckLayoutSize) -> Unit,
+    onShowPromptPageChange: (Boolean) -> Unit,
+    onShowTerminalPageChange: (Boolean) -> Unit,
+    onWindowAwareChange: (Boolean) -> Unit,
+    onAgentAlertChange: (Boolean) -> Unit,
     onCustomSlotChange: (Int, VibeAction) -> Unit,
     onResetCustomSlots: () -> Unit,
     onPromptMacroChange: (Int, PromptMacro) -> Unit,
@@ -446,7 +450,37 @@ fun SettingsBottomSheet(
                     }
                 }
 
-                // 2.5 Custom Prompt Macros Editor
+                // 2.4 Extension Pages & Smart Reverse Link Toggles
+                SectionLabel("扩展页与反向联动")
+                Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+                    ToggleRow(
+                        title = "显示 Prompt 宏页面",
+                        subtitle = "关闭时主界面仅保留简洁单页自定义键",
+                        checked = state.showPromptPage,
+                        onCheckedChange = onShowPromptPageChange
+                    )
+                    ToggleRow(
+                        title = "显示终端与 Git 页面",
+                        subtitle = "按需开启命令行快捷键专页",
+                        checked = state.showTerminalPage,
+                        onCheckedChange = onShowTerminalPageChange
+                    )
+                    ToggleRow(
+                        title = "窗口感知自动适配",
+                        subtitle = "局域网下跟随电脑前台窗口自动切换预设与页面",
+                        checked = state.windowAwareEnabled,
+                        onCheckedChange = onWindowAwareChange
+                    )
+                    ToggleRow(
+                        title = "Agent 完工震动提醒",
+                        subtitle = "通过电脑本机 POST http://127.0.0.1:8766/notify 触发手机强震",
+                        checked = state.agentAlertEnabled,
+                        onCheckedChange = onAgentAlertChange
+                    )
+                }
+
+                // 2.5 Custom Prompt Macros Editor (visible only when Prompt page is enabled)
+                if (state.showPromptPage) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -586,6 +620,8 @@ fun SettingsBottomSheet(
                             }
                         }
                     }
+                }
+
                 }
 
                 // 3. Voice Engine Selector
@@ -1140,6 +1176,144 @@ fun HistoryBottomSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ImageTransferBottomSheet(
+    state: VibeUiState,
+    onDismiss: () -> Unit,
+    onCapturePhoto: () -> Unit,
+    onPickGallery: () -> Unit,
+    onImageAutoEnterChange: (Boolean) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val lanConnected = state.mode == ConnectionMode.LAN_WS && state.lanStatus == LinkStatus.CONNECTED
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = VibeColors.SurfaceL1,
+        dragHandle = null,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = VibeSpacing.Outer, vertical = VibeSpacing.Section),
+            verticalArrangement = Arrangement.spacedBy(VibeSpacing.Section)
+        ) {
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(VibeColors.HandleGray)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(text = "图片直贴电脑输入框", style = VibeTypography.BrandTitle)
+                    Text(
+                        text = if (lanConnected) {
+                            "压缩后写入电脑剪贴板并自动 Ctrl+V"
+                        } else {
+                            "请先在局域网模式连接桌面服务"
+                        },
+                        style = VibeTypography.MicroLabel
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(VibeRadius.Control))
+                        .background(VibeColors.ElevatedL2)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = VibeIcons.Close,
+                        contentDescription = "关闭",
+                        tint = VibeColors.TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(104.dp)
+                        .clip(RoundedCornerShape(VibeRadius.Key))
+                        .background(if (lanConnected) VibeColors.AccentSurface else VibeColors.ElevatedL2)
+                        .border(
+                            1.dp,
+                            if (lanConnected) VibeColors.Accent else VibeColors.Hairline,
+                            RoundedCornerShape(VibeRadius.Key)
+                        )
+                        .clickable(enabled = lanConnected, onClick = onCapturePhoto)
+                        .padding(VibeSpacing.Section),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Icon(
+                        imageVector = VibeIcons.Camera,
+                        contentDescription = "拍照直贴",
+                        tint = if (lanConnected) VibeColors.Accent else VibeColors.IconMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(text = "拍照直贴", style = VibeTypography.CardTitle)
+                        Text(text = "草稿纸或屏幕报错", style = VibeTypography.MicroLabel)
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(104.dp)
+                        .clip(RoundedCornerShape(VibeRadius.Key))
+                        .background(VibeColors.ElevatedL2)
+                        .border(1.dp, VibeColors.Hairline, RoundedCornerShape(VibeRadius.Key))
+                        .clickable(enabled = lanConnected, onClick = onPickGallery)
+                        .padding(VibeSpacing.Section),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Icon(
+                        imageVector = VibeIcons.Photo,
+                        contentDescription = "相册选图",
+                        tint = if (lanConnected) VibeColors.TextPrimary else VibeColors.IconMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(text = "相册选图", style = VibeTypography.CardTitle)
+                        Text(text = "手机截屏或已有照片", style = VibeTypography.MicroLabel)
+                    }
+                }
+            }
+
+            ToggleRow(
+                title = "图片粘贴后自动回车",
+                subtitle = "默认关闭，方便粘贴图片后再用语音补充提问",
+                checked = state.imageAutoEnter,
+                onCheckedChange = onImageAutoEnterChange
+            )
         }
     }
 }

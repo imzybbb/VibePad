@@ -40,12 +40,26 @@ enum class IdePreset(val id: String, val label: String) {
     CHAT_APP("chat_app", "对话客户端"),
     ANTIGRAVITY("antigravity", "Antigravity"),
     CURSOR("cursor", "Cursor"),
-    VSCODE("vscode", "VS Code")
+    VSCODE("vscode", "VS Code");
+
+    companion object {
+        fun fromId(id: String?): IdePreset? = entries.firstOrNull { it.id == id }
+    }
 }
 
 enum class DeckLayoutSize(val count: Int, val label: String) {
     FOUR(4, "4 键（2×2）"),
     SIX(6, "6 键（3×2）")
+}
+
+enum class DeckPage(val id: String, val label: String) {
+    CUSTOM("custom", "自定义键"),
+    PROMPT("prompt", "Prompt 宏"),
+    TERMINAL("terminal", "终端与 Git");
+
+    companion object {
+        fun fromId(id: String?): DeckPage? = entries.firstOrNull { it.id == id }
+    }
 }
 
 enum class ActionDotKind {
@@ -59,6 +73,14 @@ enum class PttGestureBranch {
     CANCEL,
     SEND_ENTER
 }
+
+data class AgentAlert(
+    val id: Long,
+    val title: String,
+    val body: String,
+    val level: String = "done",
+    val timestampMs: Long = System.currentTimeMillis()
+)
 
 data class PromptMacro(
     val title: String,
@@ -186,6 +208,8 @@ data class VibeUiState(
     val lanPort: Int = 8765,
     val lanLatencyMs: Int? = null,
     val pcAsrReady: Boolean = false,
+    val pcActiveApp: String = "",
+    val pcActiveContext: String = "",
     val voiceEngine: VoiceEngineMode = VoiceEngineMode.PC_LOCAL,
     val hotkeyTarget: HotkeyTarget = HotkeyTarget.CTRL_SHIFT_D,
     val hidExperimentalGbk: Boolean = false,
@@ -197,6 +221,15 @@ data class VibeUiState(
     val modelStatusText: String = "未下载（约 228 MB）",
     val idePreset: IdePreset = IdePreset.CHAT_APP,
     val deckLayoutSize: DeckLayoutSize = DeckLayoutSize.SIX,
+    val showPromptPage: Boolean = false,
+    val showTerminalPage: Boolean = false,
+    val windowAwareEnabled: Boolean = true,
+    val agentAlertEnabled: Boolean = true,
+    val imageAutoEnter: Boolean = false,
+    val isSendingImage: Boolean = false,
+    val activeAlert: AgentAlert? = null,
+    val requestedDeckPage: DeckPage? = null,
+    val requestedDeckPageSeq: Long = 0L,
     val customSlots: List<VibeAction> = VibeAction.DEFAULT_SLOTS,
     val promptMacros: List<PromptMacro> = PromptMacro.DEFAULTS,
     val voiceHistory: List<VoiceHistoryItem> = emptyList(),
@@ -218,6 +251,13 @@ data class VibeUiState(
 
     val activeSlots: List<VibeAction>
         get() = customSlots.take(deckLayoutSize.count)
+
+    val visibleDeckPages: List<DeckPage>
+        get() = buildList {
+            add(DeckPage.CUSTOM)
+            if (showPromptPage) add(DeckPage.PROMPT)
+            if (showTerminalPage) add(DeckPage.TERMINAL)
+        }
 
     val activeTargetLabel: String
         get() = when (mode) {

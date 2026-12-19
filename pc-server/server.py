@@ -1,21 +1,25 @@
 """
-VibePad Windows Companion Server v1.4
-- Hot-reloads hotwords.json for coding term correction, filler cleanup & optional LLM polish
-- Supports Phone Local SenseVoice text, PC Local SenseVoice PCM audio, Prompt Macros,
-  Terminal/Git actions, horizontal cursor scrubbing, vertical scroll, and MS Pinyin Shift toggle
+VibePad Windows Companion Server v1.5
+- Multimodal: receives phone photos/screenshots -> writes Windows CF_DIB clipboard -> auto Ctrl+V
+- Reverse link 1: HTTP POST/GET http://127.0.0.1:8766/notify -> broadcasts Agent completion alert & vibration to phone
+- Reverse link 2: polls Windows foreground app -> pushes window_context to auto-adapt preset & deck page
+- Voice: Phone/PC offline SenseVoice + hotwords.json live reload + optional LLM polish (default OFF)
 """
 
 import asyncio
 import base64
 import ctypes
+import io
 import json
 import os
 import re
-import sys
 import socket
+import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -27,8 +31,9 @@ pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.01
 
 HOST = "0.0.0.0"
-PORT = 8765
-SERVER_VERSION = "1.4.0"
+WS_PORT = 8765
+HTTP_NOTIFY_PORT = 8766
+SERVER_VERSION = "1.5.0"
 
 BASE_DIR = Path(__file__).resolve().parent
 HOTWORDS_FILE = BASE_DIR / "hotwords.json"
@@ -44,6 +49,16 @@ MIRROR_URLS = [
 recognizer = None
 asr_lock = threading.Lock()
 _hotwords_cache = {"mtime": -1.0, "data": {}}
+
+CONNECTED_CLIENTS = set()
+MAIN_LOOP = None
+LAST_WINDOW_CONTEXT = {
+    "app": "",
+    "title": "",
+    "context": "",
+    "suggested_preset": None,
+    "suggested_page": None,
+}
 
 
 def get_lan_ip() -> str:
@@ -120,7 +135,6 @@ def postprocess_transcript(text: str) -> str:
             pass
 
     replacements = cfg.get("replacements", {})
-    # Replace longest keys first to prevent partial overlaps
     for src in sorted(replacements.keys(), key=len, reverse=True):
         dst = str(replacements[src])
         if src:
@@ -171,7 +185,7 @@ def init_pc_sensevoice() -> None:
     try:
         import sherpa_onnx
     except ImportError:
-        print("[ASR] sherpa-onnx not installed; PC local ASR disabled (text-paste mode still works).")
+        print("[ASR] sherpa-onnx not installed; PC local ASR disabled (text & image modes still work).")
         return
 
     try:
@@ -207,6 +221,306 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
     stream.accept_waveform(sample_rate, samples)
     rec.decode_stream(stream)
     return stream.result.text.strip()
+
+
+def set_windows_clipboard_dib(dib_bytes: bytes) -> bool:
+    if os.name != "nt":
+        return False
+
+    CF_DIB = 8
+    GMEM_MOVEABLE = 0x0002
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = ctypes.c_bool
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_bool
+
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+
+    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib_bytes))
+    if not h_mem:
+        return False
+
+    ptr = kernel32.GlobalLock(h_mem)
+    if not ptr:
+        kernel32.GlobalFree(h_mem)
+        return False
+
+    ctypes.memmove(ptr, dib_bytes, len(dib_bytes))
+    kernel32.GlobalUnlock(h_mem)
+
+    opened = False
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.03)
+
+    if not opened:
+        kernel32.GlobalFree(h_mem)
+        return False
+
+    try:
+        user32.EmptyClipboard()
+        res = user32.SetClipboardData(CF_DIB, h_mem)
+        if not res:
+            kernel32.GlobalFree(h_mem)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def paste_image_bytes(image_bytes: bytes, auto_enter: bool = False) -> tuple[bool, str]:
+    try:
+        from PIL import Image
+    except ImportError:
+        return False, "电脑端缺少 Pillow 依赖，请重新运行 start.bat 安装"
+
+    try:
+        img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        bmp_io = io.BytesIO()
+        img.save(bmp_io, format="BMP")
+        dib_bytes = bmp_io.getvalue()[14:]  # Strip 14-byte BMP file header for CF_DIB
+        if not set_windows_clipboard_dib(dib_bytes):
+            return False, "写入 Windows 图片剪贴板失败"
+        time.sleep(0.06)
+        pyautogui.hotkey("ctrl", "v")
+        if auto_enter:
+            time.sleep(0.25)
+            pyautogui.press("enter")
+        return True, f"图片已粘贴（{img.width}x{img.height}）"
+    except Exception as e:
+        return False, f"图片处理失败：{e}"
+
+
+def get_windows_foreground_info() -> tuple[str, str]:
+    if os.name != "nt":
+        return "", ""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "", ""
+
+        length = user32.GetWindowTextLengthW(hwnd)
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        if length > 0:
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+        title = title_buf.value
+
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+
+        proc_name = ""
+        if pid.value:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_ulong]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_ulong),
+            ]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+            h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if h_proc:
+                try:
+                    size = ctypes.c_ulong(512)
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    if kernel32.QueryFullProcessImageNameW(h_proc, 0, exe_buf, ctypes.byref(size)):
+                        proc_name = os.path.basename(exe_buf.value)
+                finally:
+                    kernel32.CloseHandle(h_proc)
+        return proc_name, title
+    except Exception:
+        return "", ""
+
+
+def classify_window_context(proc_name: str, title: str) -> dict:
+    p = proc_name.lower()
+    t = title.lower()
+
+    if any(k in p for k in ("windowsterminal", "wt.exe", "powershell", "pwsh", "cmd.exe", "mintty", "wezterm", "alacritty", "conhost")):
+        return {
+            "app": "Terminal",
+            "title": title[:60],
+            "context": "terminal",
+            "suggested_preset": None,
+            "suggested_page": "terminal",
+        }
+    if "antigravity" in p or "antigravity" in t:
+        return {
+            "app": "Antigravity",
+            "title": title[:60],
+            "context": "ide_antigravity",
+            "suggested_preset": "antigravity",
+            "suggested_page": "custom",
+        }
+    if "cursor" in p or " - cursor" in t:
+        return {
+            "app": "Cursor",
+            "title": title[:60],
+            "context": "ide_cursor",
+            "suggested_preset": "cursor",
+            "suggested_page": "custom",
+        }
+    if p == "code.exe" or "visual studio code" in t:
+        return {
+            "app": "VS Code",
+            "title": title[:60],
+            "context": "ide_vscode",
+            "suggested_preset": "vscode",
+            "suggested_page": "custom",
+        }
+    if any(k in p for k in ("chrome", "msedge", "firefox", "arc", "brave", "chatgpt", "claude", "dia")):
+        friendly = "Browser"
+        if "msedge" in p:
+            friendly = "Edge"
+        elif "chrome" in p:
+            friendly = "Chrome"
+        elif "claude" in p or "claude" in t:
+            friendly = "Claude"
+        elif "chatgpt" in p or "chatgpt" in t:
+            friendly = "ChatGPT"
+        elif "gemini" in t:
+            friendly = "Gemini"
+        return {
+            "app": friendly,
+            "title": title[:60],
+            "context": "chat_app",
+            "suggested_preset": "chat_app",
+            "suggested_page": "custom",
+        }
+
+    clean_app = os.path.splitext(proc_name)[0] if proc_name else ""
+    return {
+        "app": clean_app[:18],
+        "title": title[:60],
+        "context": "other",
+        "suggested_preset": None,
+        "suggested_page": None,
+    }
+
+
+async def broadcast_json(payload: dict) -> None:
+    if not CONNECTED_CLIENTS:
+        return
+    raw = json.dumps(payload, ensure_ascii=False)
+    dead = []
+    for client in list(CONNECTED_CLIENTS):
+        try:
+            await client.send(raw)
+        except Exception:
+            dead.append(client)
+    for client in dead:
+        CONNECTED_CLIENTS.discard(client)
+
+
+def broadcast_from_thread(payload: dict) -> None:
+    if MAIN_LOOP is not None and MAIN_LOOP.is_running():
+        asyncio.run_coroutine_threadsafe(broadcast_json(payload), MAIN_LOOP)
+
+
+def window_watcher_loop() -> None:
+    global LAST_WINDOW_CONTEXT
+    last_sig = ("", "")
+    while True:
+        time.sleep(0.6)
+        proc_name, title = get_windows_foreground_info()
+        if not proc_name:
+            continue
+        ctx = classify_window_context(proc_name, title)
+        sig = (ctx["app"], ctx["context"])
+        if sig != last_sig:
+            last_sig = sig
+            LAST_WINDOW_CONTEXT = ctx
+            if CONNECTED_CLIENTS:
+                broadcast_from_thread({"type": "window_context", **ctx})
+
+
+class NotifyHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, code: int, obj: dict):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/health":
+            self._send_json(200, {"ok": True, "version": SERVER_VERSION, "clients": len(CONNECTED_CLIENTS)})
+            return
+        if parsed.path == "/notify":
+            qs = urllib.parse.parse_qs(parsed.query)
+            title = (qs.get("title", ["Agent 完工"])[0]).strip() or "Agent 完工"
+            body = (qs.get("body", qs.get("msg", ["任务已结束，请回来验收"]))[0]).strip()
+            level = (qs.get("level", ["done"])[0]).strip() or "done"
+            print(f"[Notify] {title}: {body}")
+            broadcast_from_thread({"type": "agent_alert", "title": title, "body": body, "level": level})
+            self._send_json(200, {"ok": True, "delivered_to": len(CONNECTED_CLIENTS)})
+            return
+        self._send_json(404, {"ok": False, "error": "not_found"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/notify":
+            self._send_json(404, {"ok": False, "error": "not_found"})
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
+        title = "Agent 完工"
+        body = "任务已结束，请回来验收"
+        level = "done"
+        if raw.strip():
+            try:
+                obj = json.loads(raw)
+                title = str(obj.get("title", title)).strip() or title
+                body = str(obj.get("body", obj.get("message", obj.get("msg", body)))).strip()
+                level = str(obj.get("level", level)).strip() or level
+            except json.JSONDecodeError:
+                body = raw.strip()[:120]
+        print(f"[Notify] {title}: {body}")
+        broadcast_from_thread({"type": "agent_alert", "title": title, "body": body, "level": level})
+        self._send_json(200, {"ok": True, "delivered_to": len(CONNECTED_CLIENTS)})
+
+
+def start_notify_http_server() -> None:
+    try:
+        httpd = ThreadingHTTPServer((HOST, HTTP_NOTIFY_PORT), NotifyHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        print(f"Notify  : http://127.0.0.1:{HTTP_NOTIFY_PORT}/notify (POST/GET)")
+    except Exception as e:
+        print(f"[Notify] Failed to bind HTTP port {HTTP_NOTIFY_PORT}: {e}")
 
 
 def tap_left_shift_ms_ime() -> None:
@@ -337,13 +651,16 @@ def trigger_key_action(action: str, preset: str = "chat_app") -> str:
 
 async def handle_client(ws):
     peer = ws.remote_address
-    print(f"[VibePad] Client connected: {peer}")
+    CONNECTED_CLIENTS.add(ws)
+    print(f"[VibePad] Client connected: {peer} (total={len(CONNECTED_CLIENTS)})")
     await ws.send(json.dumps({
         "type": "hello",
         "version": SERVER_VERSION,
         "pc_asr_ready": recognizer is not None,
-        "capabilities": ["hotwords", "prompt_macro", "terminal_actions"],
+        "capabilities": ["hotwords", "prompt_macro", "terminal_actions", "image_paste", "window_context", "agent_alert"],
     }))
+    if LAST_WINDOW_CONTEXT.get("app"):
+        await ws.send(json.dumps({"type": "window_context", **LAST_WINDOW_CONTEXT}, ensure_ascii=False))
 
     try:
         async for raw in ws:
@@ -368,6 +685,14 @@ async def handle_client(ws):
                     print(f"[Text] {final_text} (enter={auto_enter})")
                     await asyncio.to_thread(paste_text, final_text, auto_enter)
                     await ws.send(json.dumps({"type": "ack", "message": "已发送并回车" if auto_enter else "已粘贴上屏"}))
+            elif msg_type == "image_paste":
+                b64 = str(data.get("data_b64", ""))
+                auto_enter = bool(data.get("auto_enter", False))
+                if b64:
+                    img_bytes = base64.b64decode(b64)
+                    ok, msg = await asyncio.to_thread(paste_image_bytes, img_bytes, auto_enter)
+                    print(f"[Image] {msg} ({len(img_bytes) // 1024} KB)")
+                    await ws.send(json.dumps({"type": "ack", "message": msg}))
             elif msg_type == "audio_pcm":
                 b64 = str(data.get("pcm_b64", ""))
                 sr = int(data.get("sample_rate", 16000))
@@ -405,65 +730,61 @@ async def handle_client(ws):
     except websockets.ConnectionClosed:
         pass
     finally:
-        print(f"[VibePad] Client disconnected: {peer}")
+        CONNECTED_CLIENTS.discard(ws)
+        print(f"[VibePad] Client disconnected: {peer} (total={len(CONNECTED_CLIENTS)})")
 
 
-async def main():
-    lan_ip = get_lan_ip()
-    print("=" * 58)
-    print(f"VibePad v{SERVER_VERSION} PC Companion Server (SenseVoice + Hotwords)")
-    print(f"Address : {lan_ip}:{PORT}")
-    print(f"Hotwords: {HOTWORDS_FILE.name} (live reload enabled)")
-    print("=" * 58)
-
-    threading.Thread(target=init_pc_sensevoice, daemon=True).start()
-
-    async with websockets.serve(handle_client, HOST, PORT, max_size=20 * 1024 * 1024):
-        await asyncio.Future()
-
-
-_instance_mutex = None
+# ---------- 单实例保护：同一端口只允许一个 VibePad 服务 ----------
+_MUTEX_HANDLE = None
 
 
 def acquire_single_instance() -> bool:
-    """Windows 命名互斥量：同一时间只允许一个 VibePad 服务实例。"""
-    global _instance_mutex
-    if os.name != "nt":
-        return True
-    try:
-        import ctypes as _ct
-        from ctypes import wintypes
-        k32 = _ct.WinDLL("kernel32", use_last_error=True)
-        k32.CreateMutexW.restype = wintypes.HANDLE
-        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-        h = k32.CreateMutexW(None, False, f"VibePadServerMutex{PORT}")
-        if not h:
-            return True
-        if _ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+    """用 Windows 命名互斥量 + 端口探测，防止开多个 VibePad 服务。"""
+    global _MUTEX_HANDLE
+    if os.name == "nt":
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        name = f"VibePadServerMutex{WS_PORT}"
+        _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, name)
+        if _MUTEX_HANDLE and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            print(f"[VibePad] 已有 VibePad 服务在运行（互斥量 {name}），本次启动退出")
             return False
-        _instance_mutex = h
-        return True
-    except Exception:
-        return True
-
-
-def port_available(port: int = PORT) -> bool:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.5)
     try:
-        s.bind(("0.0.0.0", port))
-        return True
-    except OSError:
+        probe.connect(("127.0.0.1", WS_PORT))
+        probe.close()
+        print(f"[VibePad] 端口 {WS_PORT} 已被占用（已有 VibePad 服务在运行），本次启动退出")
         return False
+    except OSError:
+        return True
     finally:
-        s.close()
+        try:
+            probe.close()
+        except Exception:
+            pass
+
+
+async def main():
+    global MAIN_LOOP
+    MAIN_LOOP = asyncio.get_running_loop()
+    lan_ip = get_lan_ip()
+    print("=" * 62)
+    print(f"VibePad v{SERVER_VERSION} PC Companion Server (Multimodal + Reverse Link)")
+    print(f"WebSocket : ws://{lan_ip}:{WS_PORT}/ws")
+    print(f"Hotwords  : {HOTWORDS_FILE.name} (live reload, LLM polish OFF by default)")
+    start_notify_http_server()
+    print("=" * 62)
+
+    threading.Thread(target=init_pc_sensevoice, daemon=True).start()
+    if os.name == "nt":
+        threading.Thread(target=window_watcher_loop, daemon=True).start()
+
+    async with websockets.serve(handle_client, HOST, WS_PORT, max_size=20 * 1024 * 1024):
+        await asyncio.Future()
 
 
 if __name__ == "__main__":
-    if not acquire_single_instance() or not port_available(PORT):
-        print(f"[VibePad] 已有 VibePad 服务在运行（端口 {PORT}），本次启动退出。")
+    if not acquire_single_instance():
         sys.exit(0)
-    try:
-        asyncio.run(main())
-    except OSError as e:
-        print(f"[VibePad] 端口 {PORT} 被占用，无法启动：{e}")
-        sys.exit(0)
+    asyncio.run(main())

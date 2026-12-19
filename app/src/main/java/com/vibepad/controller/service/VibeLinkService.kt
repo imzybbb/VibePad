@@ -10,6 +10,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -17,8 +18,10 @@ import com.vibepad.controller.MainActivity
 import com.vibepad.controller.data.PrefsStore
 import com.vibepad.controller.hid.BluetoothHidController
 import com.vibepad.controller.hid.HidKeyCodes
+import com.vibepad.controller.model.AgentAlert
 import com.vibepad.controller.model.ConnectionMode
 import com.vibepad.controller.model.DeckLayoutSize
+import com.vibepad.controller.model.DeckPage
 import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
@@ -32,6 +35,7 @@ import com.vibepad.controller.model.VoiceEngineMode
 import com.vibepad.controller.model.VoiceHistoryItem
 import com.vibepad.controller.network.LanWebSocketClient
 import com.vibepad.controller.util.HapticEngine
+import com.vibepad.controller.util.ImageCompressor
 import com.vibepad.controller.voice.LocalSenseVoiceEngine
 import com.vibepad.controller.voice.PcmAudioRecorder
 import kotlinx.coroutines.CoroutineScope
@@ -51,7 +55,9 @@ class VibeLinkService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "vibepad_link_channel"
+        private const val ALERT_CHANNEL_ID = "vibepad_alert_channel"
         private const val NOTIF_ID = 1001
+        private const val ALERT_NOTIF_ID = 1002
         const val ACTION_STOP = "com.vibepad.controller.ACTION_STOP_SERVICE"
 
         @Volatile
@@ -101,6 +107,11 @@ class VibeLinkService : Service() {
             modelMirror = prefs.modelMirror,
             idePreset = prefs.idePreset,
             deckLayoutSize = prefs.deckLayoutSize,
+            showPromptPage = prefs.showPromptPage,
+            showTerminalPage = prefs.showTerminalPage,
+            windowAwareEnabled = prefs.windowAwareEnabled,
+            agentAlertEnabled = prefs.agentAlertEnabled,
+            imageAutoEnter = prefs.imageAutoEnter,
             customSlots = prefs.customSlots,
             promptMacros = prefs.promptMacros,
             voiceHistory = prefs.voiceHistory,
@@ -110,7 +121,7 @@ class VibeLinkService : Service() {
             lastCrashLog = prefs.lastCrashLog
         )
 
-        createNotificationChannel()
+        createNotificationChannels()
         promoteToForeground("待机 · 双模控制器保活中")
 
         hidController = BluetoothHidController(this) { registered, status, deviceName, diag, notice ->
@@ -133,6 +144,8 @@ class VibeLinkService : Service() {
                         lanStatus = status,
                         lanLatencyMs = latencyMs ?: if (status == LinkStatus.CONNECTED) it.lanLatencyMs else null,
                         pcAsrReady = pcAsrReady ?: if (status == LinkStatus.CONNECTED) it.pcAsrReady else false,
+                        pcActiveApp = if (status == LinkStatus.CONNECTED) it.pcActiveApp else "",
+                        pcActiveContext = if (status == LinkStatus.CONNECTED) it.pcActiveContext else "",
                         statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
                     )
                 }
@@ -148,6 +161,12 @@ class VibeLinkService : Service() {
                         statusNotice = "电脑端识别并已粘贴上屏"
                     )
                 }
+            },
+            onWindowContext = { appName, contextType, suggestedPresetId, suggestedPageId ->
+                handleWindowContextUpdate(appName, contextType, suggestedPresetId, suggestedPageId)
+            },
+            onAgentAlert = { title, body, level ->
+                handleIncomingAgentAlert(title, body, level)
             }
         )
 
@@ -252,6 +271,37 @@ class VibeLinkService : Service() {
         _uiState.update { it.copy(deckLayoutSize = size) }
     }
 
+    fun setShowPromptPage(enabled: Boolean) {
+        prefs.showPromptPage = enabled
+        _uiState.update { it.copy(showPromptPage = enabled) }
+    }
+
+    fun setShowTerminalPage(enabled: Boolean) {
+        prefs.showTerminalPage = enabled
+        _uiState.update { it.copy(showTerminalPage = enabled) }
+    }
+
+    fun setWindowAwareEnabled(enabled: Boolean) {
+        prefs.windowAwareEnabled = enabled
+        _uiState.update { it.copy(windowAwareEnabled = enabled) }
+    }
+
+    fun setAgentAlertEnabled(enabled: Boolean) {
+        prefs.agentAlertEnabled = enabled
+        _uiState.update { it.copy(agentAlertEnabled = enabled) }
+    }
+
+    fun setImageAutoEnter(enabled: Boolean) {
+        prefs.imageAutoEnter = enabled
+        _uiState.update { it.copy(imageAutoEnter = enabled) }
+    }
+
+    fun dismissAlert() {
+        _uiState.update { it.copy(activeAlert = null) }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.cancel(ALERT_NOTIF_ID)
+    }
+
     fun updateCustomSlot(index: Int, action: VibeAction) {
         val current = _uiState.value.customSlots.toMutableList()
         if (index !in current.indices) return
@@ -311,6 +361,101 @@ class VibeLinkService : Service() {
     }
 
     fun hapticBranchShift() = haptics.cursorTick()
+
+    fun sendImageFromUri(uri: Uri) {
+        val state = _uiState.value
+        if (state.mode != ConnectionMode.LAN_WS || state.lanStatus != LinkStatus.CONNECTED) {
+            _uiState.update { it.copy(statusNotice = "图片直贴需要连接局域网桌面端") }
+            return
+        }
+        if (state.isSendingImage) return
+
+        haptics.confirm()
+        val autoEnter = state.imageAutoEnter
+        _uiState.update { it.copy(isSendingImage = true, statusNotice = "正在压缩并推送图片至电脑") }
+
+        scope.launch(Dispatchers.IO) {
+            val jpegBytes = ImageCompressor.compressUriToJpeg(applicationContext, uri)
+            scope.launch(Dispatchers.Main.immediate) {
+                if (jpegBytes == null || jpegBytes.isEmpty()) {
+                    _uiState.update { it.copy(isSendingImage = false, statusNotice = "读取或压缩图片失败") }
+                    return@launch
+                }
+                val kb = (jpegBytes.size / 1024).coerceAtLeast(1)
+                val ok = lanClient.sendImage(jpegBytes, autoEnter)
+                _uiState.update {
+                    it.copy(
+                        isSendingImage = false,
+                        actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                        statusNotice = if (ok) "已发送图片（${kb} KB）并粘贴至电脑" else "局域网未连接，图片发送失败"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleWindowContextUpdate(
+        appName: String,
+        contextType: String,
+        suggestedPresetId: String?,
+        suggestedPageId: String?
+    ) {
+        val state = _uiState.value
+        val preset = IdePreset.fromId(suggestedPresetId)
+        val page = DeckPage.fromId(suggestedPageId)
+
+        _uiState.update { current ->
+            val nextPreset = if (current.windowAwareEnabled && preset != null) preset else current.idePreset
+            val shouldSwitchPage = current.windowAwareEnabled &&
+                page != null &&
+                page in current.visibleDeckPages &&
+                current.pcActiveContext != contextType
+            current.copy(
+                pcActiveApp = appName,
+                pcActiveContext = contextType,
+                idePreset = nextPreset,
+                requestedDeckPage = if (shouldSwitchPage) page else current.requestedDeckPage,
+                requestedDeckPageSeq = if (shouldSwitchPage) current.requestedDeckPageSeq + 1L else current.requestedDeckPageSeq
+            )
+        }
+    }
+
+    private fun handleIncomingAgentAlert(title: String, body: String, level: String) {
+        if (!_uiState.value.agentAlertEnabled) return
+        haptics.agentAlert()
+        val alert = AgentAlert(
+            id = System.currentTimeMillis(),
+            title = title,
+            body = body,
+            level = level
+        )
+        _uiState.update {
+            it.copy(
+                activeAlert = alert,
+                statusNotice = "$title：$body"
+            )
+        }
+        postAgentAlertNotification(title, body)
+    }
+
+    private fun postAgentAlertNotification(title: String, body: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        val nm = getSystemService(NotificationManager::class.java)
+        nm?.notify(ALERT_NOTIF_ID, notif)
+    }
 
     fun triggerAction(action: VibeAction, isRepeat: Boolean = false) {
         val state = _uiState.value
@@ -672,9 +817,10 @@ class VibeLinkService : Service() {
         }
     }
 
-    private fun createNotificationChannel() {
+    private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            val linkChannel = NotificationChannel(
                 CHANNEL_ID,
                 "VibePad 连接保活",
                 NotificationManager.IMPORTANCE_LOW
@@ -682,8 +828,16 @@ class VibeLinkService : Service() {
                 description = "保持局域网与蓝牙控制器在分屏和后台时不断连"
                 setShowBadge(false)
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.createNotificationChannel(channel)
+            val alertChannel = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "Agent 完工提醒",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "电脑端 Agent 任务结束或等待审批时的强震动通知"
+                enableVibration(true)
+            }
+            nm.createNotificationChannel(linkChannel)
+            nm.createNotificationChannel(alertChannel)
         }
     }
 

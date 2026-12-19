@@ -21,7 +21,6 @@ class PrefsStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("vibepad_prefs", Context.MODE_PRIVATE)
 
-
     var mode: ConnectionMode
         get() = runCatching {
             ConnectionMode.valueOf(prefs.getString("mode", ConnectionMode.LAN_WS.name)!!)
@@ -164,6 +163,27 @@ class PrefsStore(context: Context) {
             }
             prefs.edit().putString("voice_history_json", arr.toString()).apply()
         }
+
+
+    var showPromptPage: Boolean
+        get() = prefs.getBoolean("show_prompt_page", false)
+        set(value) = prefs.edit().putBoolean("show_prompt_page", value).apply()
+
+    var showTerminalPage: Boolean
+        get() = prefs.getBoolean("show_terminal_page", false)
+        set(value) = prefs.edit().putBoolean("show_terminal_page", value).apply()
+
+    var windowAwareEnabled: Boolean
+        get() = prefs.getBoolean("window_aware_enabled", true)
+        set(value) = prefs.edit().putBoolean("window_aware_enabled", value).apply()
+
+    var agentAlertEnabled: Boolean
+        get() = prefs.getBoolean("agent_alert_enabled", true)
+        set(value) = prefs.edit().putBoolean("agent_alert_enabled", value).apply()
+
+    var imageAutoEnter: Boolean
+        get() = prefs.getBoolean("image_auto_enter", false)
+        set(value) = prefs.edit().putBoolean("image_auto_enter", value).apply()
 
     var volumeKeyHijack: Boolean
         get() = prefs.getBoolean("volume_hijack", true)
