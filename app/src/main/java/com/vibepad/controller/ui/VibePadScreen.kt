@@ -1084,6 +1084,7 @@ private fun PrimaryThumbDeck(
                 val engineBadge = when {
                     state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> "上滑取消"
                     state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> "右滑直发"
+                    state.mode == ConnectionMode.BLUETOOTH_HID && state.voiceEngine == VoiceEngineMode.PC_LOCAL -> "需切换引擎"
                     state.voiceEngine == VoiceEngineMode.PHONE_LOCAL -> "端侧 SenseVoice"
                     state.voiceEngine == VoiceEngineMode.PC_LOCAL -> if (state.pcAsrEngine == PcAsrEngine.WHISPER_GPU) "Whisper GPU" else "电脑 SenseVoice"
                     else -> state.hotkeyTarget.label

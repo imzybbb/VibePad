@@ -9,7 +9,7 @@ VibePad 由两块组成：
 
 ## 功能一览
 
-### Android 端（v1.6.1）
+### Android 端（v1.6.2）
 
 - **双模连接**
   - **局域网 WebSocket 模式**：默认地址 `192.168.1.100:8765`（占位默认值，连不上就在 App 设置里改成电脑实际 IP），路径 `/ws`，2.2 秒断线自动重连，显示 RTT 延迟。
@@ -42,6 +42,11 @@ VibePad 由两块组成：
   - 按住说话零阻塞：`AudioRecord` 建/录/放 + 静音裁切移到独立 `VibePad-AudioWorker` 串行线程，20ms 小帧读取，主线程零阻塞；抬起 160ms 完整退场动画、按下 50ms 瞬响应。
   - 快速连点会话隔离（`sessionId`）：按 < 250ms 立即作废并提示「说话时间过短」，不抢麦、不卡 UI。
   - 识别卡死修复：`ack` 未识别到语音、断线或 > 8 秒超时自动解锁，可连续抢按；电脑端 `server.py` 上游已合入 `RLock` 死锁修复。
+
+  - **v1.6.2 修复**
+  - 语音尾音完整性：抬起仍 0ms 收回界面，但后台音频线程继续采集 260ms 尾音（期间再按立刻抢占新会话）；静音裁切阈值 0.012 → 0.006（前留 200ms / 后留 280ms），结尾追加 250ms 静音缓冲防 CTC 模型吞末字。
+  - 手机本地引擎锁 `language = "zh"`（消除短句蹦日文假名）；录音源从 `VOICE_RECOGNITION` 切回 `MIC` 并加带上限的轻度自动增益归一化（最高 5x，静音底噪不放大）。
+  - 蓝牙 HID 模式防呆：切到蓝牙模式时若当前停在「电脑本地引擎」自动改手机本地引擎（有模型时）或电脑热键；报错/拦截/未识别/说话过短时自动清空旧转写残留。
 
 - **实体音量键盲操 + 后台保活**：前台接管音量键（按住音量下 = 按住说话，单按音量上 = 回车）；连接、蓝牙与端侧推理托管在 `VibeLinkService` 前台保活服务，`MainActivity` 配置了 `configChanges`，分屏/浮窗/退后台不断连。
 - **视觉规范**：纯黑 OLED 工业风（`#0A0A0A` 画布 / `#151516` 卡片 / `#2E63FF` 单主色 / 零 Emoji 等线宽矢量图标 / `tabular-nums` 等宽数字）。
@@ -99,8 +104,8 @@ VibePad/
 
 | 文件 | 说明 |
 | --- | --- |
-| `VibePad-v1.6.1-android.apk` | 安卓安装包（Android 9+） |
-| `VibePad-PC-Launcher-v1.6.1.zip` | Windows 端：`VibePadPanel.exe` 快捷启动面板 + `pc-server` 源码 |
+| `VibePad-v1.6.2-android.apk` | 安卓安装包（Android 9+） |
+| `VibePad-PC-Launcher-v1.6.2.zip` | Windows 端：`VibePadPanel.exe` 快捷启动面板 + `pc-server` 源码 |
 
 ### Android 端
 
@@ -111,7 +116,7 @@ VibePad/
 
 前置：Python 3.10+（安装时勾选 **Add python.exe to PATH**）。
 
-1. 解压 `VibePad-PC-Launcher-v1.6.1.zip`。
+1. 解压 `VibePad-PC-Launcher-v1.6.2.zip`。
 2. 首次先双击 `pc-server\launcher\start.bat`：自动创建 `pc-server\.venv`、安装依赖并打开面板（只需一次）。
 3. 之后直接双击 `VibePadPanel.exe` 即可打开面板（可最小化到托盘，单实例）。
 4. 面板里点「启动服务」；「语音识别引擎」点「下载模型」（或首次启动服务时自动下载 228 MB 模型，走 hf-mirror）。
@@ -162,7 +167,7 @@ WebSocket：`ws://<PC_IP>:8765/ws`（`max_size = 20MB`）。消息为 JSON：
 
 ### Android
 
-- **云端（推荐）**：push 到 `main` 分支 → GitHub Actions 自动下载 `sherpa-onnx-2.0.4.aar` → `gradle assembleDebug` → 在运行记录底部下载 `VibePad-v1.6.1-debug-apk` 工件（解压即 `app-debug.apk`）。
+- **云端（推荐）**：push 到 `main` 分支 → GitHub Actions 自动下载 `sherpa-onnx-2.0.4.aar` → `gradle assembleDebug` → 在运行记录底部下载 `VibePad-v1.6.2-debug-apk` 工件（解压即 `app-debug.apk`）。
 - **本地**：Android Studio（Ladybug 或更新，JDK 17）打开本目录；先运行 `download-aar.bat`（下载 `app/libs/sherpa-onnx.aar`），再 `Build → Build Bundle(s) / APK(s) → Build APK(s)`。
 
 ### Windows 端

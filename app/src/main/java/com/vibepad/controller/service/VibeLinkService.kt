@@ -169,6 +169,7 @@ class VibeLinkService : Service() {
                         pcActiveApp = if (status == LinkStatus.CONNECTED) it.pcActiveApp else "",
                         pcActiveContext = if (status == LinkStatus.CONNECTED) it.pcActiveContext else "",
                         isTranscribing = if (shouldResetTranscribing) false else it.isTranscribing,
+                        transcriptPreview = if (shouldResetTranscribing && notice.isNotEmpty()) "" else it.transcriptPreview,
                         statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
                     )
                 }
@@ -206,6 +207,11 @@ class VibeLinkService : Service() {
             }
         }
         localAsr.refreshInitialState()
+        if (_uiState.value.mode == ConnectionMode.BLUETOOTH_HID && _uiState.value.voiceEngine == VoiceEngineMode.PC_LOCAL) {
+            val fallback = if (localAsr.isModelDownloaded()) VoiceEngineMode.PHONE_LOCAL else VoiceEngineMode.PC_HOTKEY
+            prefs.voiceEngine = fallback
+            _uiState.update { it.copy(voiceEngine = fallback) }
+        }
 
         recorder = PcmAudioRecorder { sessionId, rms ->
             if (sessionId == activePttSessionId) {
@@ -246,7 +252,29 @@ class VibeLinkService : Service() {
     fun switchMode(newMode: ConnectionMode) {
         if (_uiState.value.isPttActive) handlePttUp(PttGestureBranch.CANCEL)
         prefs.mode = newMode
-        _uiState.update { it.copy(mode = newMode, statusNotice = "") }
+        var nextEngine = _uiState.value.voiceEngine
+        var notice = ""
+        if (newMode == ConnectionMode.BLUETOOTH_HID && nextEngine == VoiceEngineMode.PC_LOCAL) {
+            nextEngine = if (localAsr.isModelDownloaded()) {
+                VoiceEngineMode.PHONE_LOCAL
+            } else {
+                VoiceEngineMode.PC_HOTKEY
+            }
+            prefs.voiceEngine = nextEngine
+            notice = if (nextEngine == VoiceEngineMode.PHONE_LOCAL) {
+                "蓝牙模式已自动切至「手机本地引擎」"
+            } else {
+                "蓝牙模式不支持电脑音频，已自动切至「电脑热键」"
+            }
+        }
+        _uiState.update {
+            it.copy(
+                mode = newMode,
+                voiceEngine = nextEngine,
+                transcriptPreview = "",
+                statusNotice = notice
+            )
+        }
         if (newMode == ConnectionMode.BLUETOOTH_HID) initBluetooth()
         updateNotification()
     }
@@ -540,6 +568,7 @@ class VibeLinkService : Service() {
         _uiState.update {
             it.copy(
                 actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                transcriptPreview = if (ok) it.transcriptPreview else "",
                 statusNotice = if (ok) {
                     "已执行：${action.label}"
                 } else {
@@ -670,7 +699,8 @@ class VibeLinkService : Service() {
         }
 
         if (needsMic && !hasMicPermission) {
-            _uiState.update { it.copy(statusNotice = "请授予麦克风权限后再按住说话") }
+            haptics.reject()
+            _uiState.update { it.copy(transcriptPreview = "", statusNotice = "请授予麦克风权限后再按住说话") }
             return false
         }
 
@@ -678,12 +708,19 @@ class VibeLinkService : Service() {
             state.modelState != ModelDownloadState.READY &&
             !localAsr.isModelDownloaded()
         ) {
-            _uiState.update { it.copy(statusNotice = "手机本地模型尚未下载，请点右上角设置下载（约 228 MB）") }
+            haptics.reject()
+            _uiState.update { it.copy(transcriptPreview = "", statusNotice = "手机本地模型尚未下载，请点右上角设置下载（约 228 MB）") }
             return false
         }
 
         if (state.mode == ConnectionMode.BLUETOOTH_HID && state.voiceEngine == VoiceEngineMode.PC_LOCAL) {
-            _uiState.update { it.copy(statusNotice = "蓝牙模式无法传音频给电脑，请在设置切到「手机本地引擎」或「电脑热键」") }
+            haptics.reject()
+            _uiState.update {
+                it.copy(
+                    transcriptPreview = "",
+                    statusNotice = "蓝牙模式无法传音频给电脑，请在设置切到「手机本地引擎」或「电脑热键」"
+                )
+            }
             return false
         }
 
@@ -748,7 +785,7 @@ class VibeLinkService : Service() {
         if (branch == PttGestureBranch.CANCEL) {
             haptics.reject()
             if (usedMic) recorder.cancelSession(sessionId) else sendHotkeyUp(state)
-            _uiState.update { it.copy(statusNotice = "已取消本次录音") }
+            _uiState.update { it.copy(transcriptPreview = "", statusNotice = "已取消本次录音") }
             return
         }
 
@@ -761,7 +798,7 @@ class VibeLinkService : Service() {
         // Fast accidental tap (< 250ms): cancel off-thread immediately and show notice
         if (heldMs < 250L) {
             recorder.cancelSession(sessionId)
-            _uiState.update { it.copy(statusNotice = "说话时间过短") }
+            _uiState.update { it.copy(transcriptPreview = "", statusNotice = "说话时间过短") }
             return
         }
 
@@ -783,9 +820,9 @@ class VibeLinkService : Service() {
         voiceEngine: VoiceEngineMode,
         effectiveAutoEnter: Boolean
     ) {
-        if (audio.floatSamples.size < PcmAudioRecorder.SAMPLE_RATE / 4) {
+        if (audio.floatSamples.isEmpty()) {
             if (!_uiState.value.isPttActive) {
-                _uiState.update { it.copy(statusNotice = "说话时间过短") }
+                _uiState.update { it.copy(transcriptPreview = "", statusNotice = "说话时间过短") }
             }
             return
         }
@@ -810,7 +847,7 @@ class VibeLinkService : Service() {
                 val ok = lanClient.sendPcmAudio(audio.pcm16LeBytes, audio.sampleRate, effectiveAutoEnter)
                 if (!ok) {
                     _uiState.update {
-                        it.copy(isTranscribing = false, statusNotice = "局域网未连接，无法发送音频给电脑")
+                        it.copy(isTranscribing = false, transcriptPreview = "", statusNotice = "局域网未连接，无法发送音频给电脑")
                     }
                 } else {
                     startTranscribingTimeout()
@@ -833,7 +870,7 @@ class VibeLinkService : Service() {
     private fun handleLocalTranscript(text: String, costMs: Long, autoEnter: Boolean) {
         val state = _uiState.value
         if (text.isBlank()) {
-            _uiState.update { it.copy(isTranscribing = false, statusNotice = "未识别到有效语音") }
+            _uiState.update { it.copy(isTranscribing = false, transcriptPreview = "", statusNotice = "未识别到有效语音") }
             return
         }
 

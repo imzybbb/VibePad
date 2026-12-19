@@ -40,7 +40,7 @@ HOST = "0.0.0.0"
 WS_PORT = 8765
 HTTP_NOTIFY_PORT = 8766
 UDP_DISCOVERY_PORT = 8767
-SERVER_VERSION = "1.6.1"
+SERVER_VERSION = "1.6.2"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "server_config.json"

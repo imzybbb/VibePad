@@ -142,7 +142,7 @@ class LocalSenseVoiceEngine(
                 modelConfig = OfflineModelConfig(
                     senseVoice = OfflineSenseVoiceModelConfig(
                         model = modelFile.absolutePath,
-                        language = "",
+                        language = "zh",
                         useInverseTextNormalization = true
                     ),
                     tokens = tokensFile.absolutePath,
