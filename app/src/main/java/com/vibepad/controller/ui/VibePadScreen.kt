@@ -6,6 +6,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +24,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -39,7 +43,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -48,6 +54,9 @@ import com.vibepad.controller.model.ConnectionMode
 import com.vibepad.controller.model.DeckLayoutSize
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
+import com.vibepad.controller.model.PromptMacro
+import com.vibepad.controller.model.PttGestureBranch
+import com.vibepad.controller.model.TerminalAction
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VibeUiState
 import com.vibepad.controller.model.VoiceEngineMode
@@ -69,10 +78,14 @@ fun VibePadScreen(
     state: VibeUiState,
     onModeChange: (ConnectionMode) -> Unit,
     onActionTrigger: (VibeAction, Boolean) -> Unit,
+    onPromptMacroTrigger: (PromptMacro) -> Unit,
+    onTerminalActionTrigger: (TerminalAction) -> Unit,
     onPttDown: () -> Unit,
-    onPttUp: () -> Unit,
+    onPttUp: (PttGestureBranch) -> Unit,
+    onPttBranchShift: () -> Unit,
     onScrollStep: (Int) -> Unit,
     onCursorStep: (Int) -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Column(
@@ -82,11 +95,13 @@ fun VibePadScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = VibeSpacing.Outer, vertical = VibeSpacing.Section),
-        verticalArrangement = Arrangement.spacedBy(VibeSpacing.Section)
+        verticalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
     ) {
         TopHeaderBar(
             mode = state.mode,
+            hasHistory = state.voiceHistory.isNotEmpty(),
             onModeChange = onModeChange,
+            onOpenHistory = onOpenHistory,
             onOpenSettings = onOpenSettings
         )
 
@@ -95,11 +110,11 @@ fun VibePadScreen(
             onClick = onOpenSettings
         )
 
-        CustomActionGrid(
-            slots = state.activeSlots,
-            preset = state.idePreset,
-            compact = state.deckLayoutSize == DeckLayoutSize.SIX,
-            onActionTrigger = onActionTrigger
+        MultiPageDeckPager(
+            state = state,
+            onActionTrigger = onActionTrigger,
+            onPromptMacroTrigger = onPromptMacroTrigger,
+            onTerminalActionTrigger = onTerminalActionTrigger
         )
 
         TouchControlStrip(
@@ -112,6 +127,7 @@ fun VibePadScreen(
             state = state,
             onPttDown = onPttDown,
             onPttUp = onPttUp,
+            onPttBranchShift = onPttBranchShift,
             onSendTrigger = { onActionTrigger(VibeAction.ENTER, false) },
             modifier = Modifier
                 .fillMaxWidth()
@@ -123,7 +139,9 @@ fun VibePadScreen(
 @Composable
 private fun TopHeaderBar(
     mode: ConnectionMode,
+    hasHistory: Boolean,
     onModeChange: (ConnectionMode) -> Unit,
+    onOpenHistory: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     Row(
@@ -174,7 +192,7 @@ private fun TopHeaderBar(
                         .clip(CircleShape)
                         .background(bg)
                         .clickable { onModeChange(item) }
-                        .padding(horizontal = 12.dp),
+                        .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -187,20 +205,37 @@ private fun TopHeaderBar(
             }
         }
 
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(VibeRadius.Control))
-                .background(VibeColors.SurfaceL1)
-                .clickable(onClick = onOpenSettings),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = VibeIcons.Sliders,
-                contentDescription = "连接与配置",
-                tint = VibeColors.TextSecondary,
-                modifier = Modifier.size(17.dp)
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(VibeRadius.Control))
+                    .background(VibeColors.SurfaceL1)
+                    .clickable(onClick = onOpenHistory),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = VibeIcons.Clock,
+                    contentDescription = "语音历史",
+                    tint = if (hasHistory) VibeColors.TextPrimary else VibeColors.TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(VibeRadius.Control))
+                    .background(VibeColors.SurfaceL1)
+                    .clickable(onClick = onOpenSettings),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = VibeIcons.Sliders,
+                    contentDescription = "连接与配置",
+                    tint = VibeColors.TextSecondary,
+                    modifier = Modifier.size(17.dp)
+                )
+            }
         }
     }
 }
@@ -222,8 +257,8 @@ private fun StatusDeckCard(
             .clip(RoundedCornerShape(VibeRadius.Card))
             .background(VibeColors.SurfaceL1)
             .clickable(onClick = onClick)
-            .padding(VibeSpacing.Section),
-        verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+            .padding(horizontal = VibeSpacing.Section, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -263,8 +298,8 @@ private fun StatusDeckCard(
         val subline = when {
             state.transcriptPreview.isNotBlank() -> state.transcriptPreview
             state.statusNotice.isNotBlank() -> state.statusNotice
-            state.volumeKeyHijack -> "实体音量键已接管：下键按住说话 · 上键发送"
-            else -> "点击此处配置连接、语音引擎与自定义按键"
+            state.volumeKeyHijack -> "音量下键按住说话 · 音量上键发送 · 按键区可左右翻页"
+            else -> "点击此处配置连接、语音引擎、自定义按键与短语宏"
         }
         Text(
             text = subline,
@@ -278,17 +313,90 @@ private fun StatusDeckCard(
 }
 
 @Composable
+private fun MultiPageDeckPager(
+    state: VibeUiState,
+    onActionTrigger: (VibeAction, Boolean) -> Unit,
+    onPromptMacroTrigger: (PromptMacro) -> Unit,
+    onTerminalActionTrigger: (TerminalAction) -> Unit
+) {
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val scope = rememberCoroutineScope()
+    val pageLabels = listOf("自定义键", "Prompt 宏", "终端与 Git")
+
+    Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(206.dp),
+            pageSpacing = VibeSpacing.Compact
+        ) { page ->
+            when (page) {
+                0 -> CustomActionGrid(
+                    slots = state.activeSlots,
+                    preset = state.idePreset,
+                    compact = state.deckLayoutSize == DeckLayoutSize.SIX,
+                    onActionTrigger = onActionTrigger
+                )
+                1 -> PromptMacroGrid(
+                    macros = state.promptMacros,
+                    onTrigger = onPromptMacroTrigger
+                )
+                else -> TerminalActionGrid(
+                    onTrigger = onTerminalActionTrigger
+                )
+            }
+        }
+
+        // Minimalist page indicator tabs (0 emoji, single accent highlight)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            pageLabels.forEachIndexed { idx, label ->
+                val active = pagerState.currentPage == idx
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
+                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (active) 6.dp else 4.dp)
+                            .clip(CircleShape)
+                            .background(if (active) VibeColors.Accent else VibeColors.HandleGray)
+                    )
+                    Text(
+                        text = label,
+                        style = VibeTypography.MicroLabel.copy(
+                            color = if (active) VibeColors.TextPrimary else VibeColors.TextTertiary
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CustomActionGrid(
     slots: List<VibeAction>,
     preset: IdePreset,
     compact: Boolean,
     onActionTrigger: (VibeAction, Boolean) -> Unit
 ) {
-    val tileHeight: Dp = if (compact) 64.dp else 78.dp
+    val tileHeight: Dp = if (compact) 62.dp else 96.dp
     val rowGap: Dp = if (compact) VibeSpacing.Tight else VibeSpacing.Compact
     val rows = slots.chunked(2)
 
-    Column(verticalArrangement = Arrangement.spacedBy(rowGap)) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(rowGap)
+    ) {
         rows.forEachIndexed { rowIdx, pair ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -305,10 +413,206 @@ private fun CustomActionGrid(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                if (pair.size == 1) {
-                    Spacer(modifier = Modifier.weight(1f))
+                if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PromptMacroGrid(
+    macros: List<PromptMacro>,
+    onTrigger: (PromptMacro) -> Unit
+) {
+    val rows = macros.take(6).chunked(2)
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+    ) {
+        rows.forEachIndexed { rIdx, pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
+            ) {
+                pair.forEachIndexed { cIdx, macro ->
+                    PromptMacroTile(
+                        key = "macro_${rIdx}_${cIdx}_${macro.title}",
+                        macro = macro,
+                        onClick = { onTrigger(macro) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PromptMacroTile(
+    key: String,
+    macro: PromptMacro,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val latestClick by rememberUpdatedState(onClick)
+    val bg by animateColorAsState(
+        targetValue = if (pressed) VibeColors.ElevatedL2 else VibeColors.SurfaceL1,
+        animationSpec = tween(80),
+        label = "macroBg"
+    )
+
+    Column(
+        modifier = modifier
+            .height(62.dp)
+            .clip(RoundedCornerShape(VibeRadius.Key))
+            .background(bg)
+            .pointerInput(key) {
+                detectTapGestures(
+                    onPress = {
+                        pressed = true
+                        val released = tryAwaitRelease()
+                        pressed = false
+                        if (released) latestClick()
+                    }
+                )
+            }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = macro.title,
+                style = VibeTypography.CardTitle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (macro.autoEnter) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(VibeColors.Accent)
+                )
+            }
+        }
+        Text(
+            text = macro.content,
+            style = VibeTypography.MicroLabel,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TerminalActionGrid(
+    onTrigger: (TerminalAction) -> Unit
+) {
+    val rows = TerminalAction.entries.chunked(2)
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+    ) {
+        rows.forEach { pair ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
+            ) {
+                pair.forEach { action ->
+                    TerminalTile(
+                        action = action,
+                        icon = when (action) {
+                            TerminalAction.CTRL_C -> VibeIcons.StopSquare
+                            TerminalAction.RERUN_LAST -> VibeIcons.RotateCcw
+                            TerminalAction.GIT_STATUS, TerminalAction.GIT_DIFF -> VibeIcons.GitBranch
+                            TerminalAction.CLEAR -> VibeIcons.Trash
+                            TerminalAction.TAB_COMPLETE -> VibeIcons.Terminal
+                        },
+                        onClick = { onTrigger(action) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TerminalTile(
+    action: TerminalAction,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val latestClick by rememberUpdatedState(onClick)
+    val bg by animateColorAsState(
+        targetValue = if (pressed) VibeColors.ElevatedL2 else VibeColors.SurfaceL1,
+        animationSpec = tween(80),
+        label = "termBg"
+    )
+
+    Column(
+        modifier = modifier
+            .height(62.dp)
+            .clip(RoundedCornerShape(VibeRadius.Key))
+            .background(bg)
+            .pointerInput(action.id) {
+                detectTapGestures(
+                    onPress = {
+                        pressed = true
+                        val released = tryAwaitRelease()
+                        pressed = false
+                        if (released) latestClick()
+                    }
+                )
+            }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = action.label,
+                tint = if (pressed) VibeColors.TextPrimary else VibeColors.IconMuted,
+                modifier = Modifier.size(16.dp)
+            )
+            if (action == TerminalAction.CTRL_C) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(VibeColors.SemanticNegative.copy(alpha = 0.85f))
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom
+        ) {
+            Text(
+                text = action.label,
+                style = VibeTypography.CardTitle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = action.hint,
+                style = VibeTypography.MonoBadge,
+                maxLines = 1
+            )
         }
     }
 }
@@ -350,7 +654,6 @@ private fun ActionKeyTile(
                     onPress = {
                         pressed = true
                         if (latestRepeatable) {
-                            // Fire immediately, then repeat smoothly while held down
                             latestTrigger(false)
                             val repeatJob = coroutineScope.launch {
                                 delay(320L)
@@ -441,7 +744,7 @@ private fun TouchControlStrip(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .height(64.dp)
             .clip(RoundedCornerShape(VibeRadius.Card))
             .background(if (isDragging) VibeColors.SurfaceL1Pressed else VibeColors.SurfaceL1)
             .pointerInput(Unit) {
@@ -470,7 +773,6 @@ private fun TouchControlStrip(
                                 axis = if (abs(rawDx) >= abs(rawDy)) DragAxis.HORIZONTAL else DragAxis.VERTICAL
                             }
                         }
-
                         when (axis) {
                             DragAxis.HORIZONTAL -> {
                                 accX += dragAmount.x
@@ -558,28 +860,40 @@ private fun TouchControlStrip(
 private fun PrimaryThumbDeck(
     state: VibeUiState,
     onPttDown: () -> Unit,
-    onPttUp: () -> Unit,
+    onPttUp: (PttGestureBranch) -> Unit,
+    onPttBranchShift: () -> Unit,
     onSendTrigger: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val latestPttDown by rememberUpdatedState(onPttDown)
     val latestPttUp by rememberUpdatedState(onPttUp)
+    val latestShift by rememberUpdatedState(onPttBranchShift)
     val latestSend by rememberUpdatedState(onSendTrigger)
 
     var sendPressed by remember { mutableStateOf(false) }
+    var activeBranch by remember { mutableStateOf(PttGestureBranch.NORMAL) }
+    val slideThresholdPx = with(LocalDensity.current) { 54.dp.toPx() }
 
-    val pttBg by animateColorAsState(
-        targetValue = if (state.isPttActive) VibeColors.AccentSurface else VibeColors.SurfaceL1,
-        animationSpec = tween(120),
-        label = "pttBg"
-    )
-    val pttBorder by animateColorAsState(
-        targetValue = if (state.isPttActive) VibeColors.Accent else VibeColors.Hairline,
-        animationSpec = tween(120),
-        label = "pttBorder"
-    )
+    val pttTargetBg = when {
+        !state.isPttActive -> VibeColors.SurfaceL1
+        activeBranch == PttGestureBranch.CANCEL -> Color(0x1FFB7185)
+        activeBranch == PttGestureBranch.SEND_ENTER -> Color(0x1F34D399)
+        else -> VibeColors.AccentSurface
+    }
+    val pttTargetBorder = when {
+        !state.isPttActive -> VibeColors.Hairline
+        activeBranch == PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
+        activeBranch == PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
+        else -> VibeColors.Accent
+    }
+    val pttBg by animateColorAsState(targetValue = pttTargetBg, animationSpec = tween(120), label = "pttBg")
+    val pttBorder by animateColorAsState(targetValue = pttTargetBorder, animationSpec = tween(120), label = "pttBorder")
     val sendBg by animateColorAsState(
-        targetValue = if (sendPressed) VibeColors.ElevatedL2 else VibeColors.SurfaceL1,
+        targetValue = if (sendPressed || (state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER)) {
+            VibeColors.ElevatedL2
+        } else {
+            VibeColors.SurfaceL1
+        },
         animationSpec = tween(90),
         label = "sendBg"
     )
@@ -595,17 +909,41 @@ private fun PrimaryThumbDeck(
                 .clip(RoundedCornerShape(VibeRadius.Card))
                 .background(pttBg)
                 .border(1.dp, pttBorder, RoundedCornerShape(VibeRadius.Card))
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = {
-                            latestPttDown()
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                latestPttUp()
+                .pointerInput(slideThresholdPx) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val startPos = down.position
+                        var currentBranch = PttGestureBranch.NORMAL
+                        activeBranch = PttGestureBranch.NORMAL
+                        latestPttDown()
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    break
+                                }
+                                val dx = change.position.x - startPos.x
+                                val dy = change.position.y - startPos.y
+                                val nextBranch = when {
+                                    dy < -slideThresholdPx && abs(dy) >= abs(dx) -> PttGestureBranch.CANCEL
+                                    dx > slideThresholdPx && abs(dx) > abs(dy) -> PttGestureBranch.SEND_ENTER
+                                    else -> PttGestureBranch.NORMAL
+                                }
+                                if (nextBranch != currentBranch) {
+                                    currentBranch = nextBranch
+                                    activeBranch = nextBranch
+                                    latestShift()
+                                }
+                                change.consume()
                             }
+                        } finally {
+                            val releaseBranch = currentBranch
+                            activeBranch = PttGestureBranch.NORMAL
+                            latestPttUp(releaseBranch)
                         }
-                    )
+                    }
                 }
                 .padding(VibeSpacing.Outer),
             verticalArrangement = Arrangement.SpaceBetween
@@ -618,16 +956,32 @@ private fun PrimaryThumbDeck(
                 Icon(
                     imageVector = VibeIcons.Mic,
                     contentDescription = "按住说话",
-                    tint = if (state.isPttActive) VibeColors.Accent else VibeColors.TextSecondary,
+                    tint = when {
+                        !state.isPttActive -> VibeColors.TextSecondary
+                        activeBranch == PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
+                        activeBranch == PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
+                        else -> VibeColors.Accent
+                    },
                     modifier = Modifier.size(22.dp)
                 )
 
-                val engineBadge = when (state.voiceEngine) {
-                    VoiceEngineMode.PHONE_LOCAL -> "端侧 SenseVoice"
-                    VoiceEngineMode.PC_LOCAL -> "电脑 SenseVoice"
-                    VoiceEngineMode.PC_HOTKEY -> state.hotkeyTarget.label
+                val engineBadge = when {
+                    state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> "上滑取消"
+                    state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> "右滑直发"
+                    state.voiceEngine == VoiceEngineMode.PHONE_LOCAL -> "端侧 SenseVoice"
+                    state.voiceEngine == VoiceEngineMode.PC_LOCAL -> "电脑 SenseVoice"
+                    else -> state.hotkeyTarget.label
                 }
-                Text(text = engineBadge, style = VibeTypography.MonoBadge)
+                Text(
+                    text = engineBadge,
+                    style = VibeTypography.MonoBadge.copy(
+                        color = when {
+                            state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
+                            state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
+                            else -> VibeColors.TextTertiary
+                        }
+                    )
+                )
             }
 
             if (state.isPttActive) {
@@ -636,23 +990,36 @@ private fun PrimaryThumbDeck(
                         text = formatTimer(state.pttDurationMs),
                         style = VibeTypography.TabularTimer
                     )
-                    AudioLevelMeter(level = state.audioLevel)
+                    AudioLevelMeter(
+                        level = state.audioLevel,
+                        barColor = when (activeBranch) {
+                            PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
+                            PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
+                            PttGestureBranch.NORMAL -> VibeColors.Accent
+                        }
+                    )
                 }
             } else {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Micro)) {
                 val primaryLabel = when {
+                    state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> "松开取消"
+                    state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> "松开直发"
                     state.isPttActive -> "正在聆听"
                     state.isTranscribing -> "识别处理中"
                     else -> "按住说话"
                 }
+                val subHint = when {
+                    state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> "不发送本次录音内容"
+                    state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> "识别完成后自动回车发送"
+                    state.isPttActive -> "上滑取消 · 右滑直发"
+                    state.volumeKeyHijack -> "音量下键同效 · 上滑取消"
+                    else -> "上滑取消 · 右滑直发"
+                }
                 Text(text = primaryLabel, style = VibeTypography.PrimaryDeckLabel)
-                Text(
-                    text = if (state.volumeKeyHijack) "音量下键同效" else "松开自动识别上屏",
-                    style = VibeTypography.MicroLabel
-                )
+                Text(text = subHint, style = VibeTypography.MicroLabel)
             }
         }
 
@@ -662,7 +1029,15 @@ private fun PrimaryThumbDeck(
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(VibeRadius.Card))
                 .background(sendBg)
-                .border(1.dp, VibeColors.Hairline, RoundedCornerShape(VibeRadius.Card))
+                .border(
+                    1.dp,
+                    if (state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER) {
+                        VibeColors.SemanticPositive
+                    } else {
+                        VibeColors.Hairline
+                    },
+                    RoundedCornerShape(VibeRadius.Card)
+                )
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onPress = {
@@ -695,7 +1070,7 @@ private fun PrimaryThumbDeck(
 }
 
 @Composable
-private fun AudioLevelMeter(level: Float) {
+private fun AudioLevelMeter(level: Float, barColor: Color = VibeColors.Accent) {
     val safeLevel = if (level.isFinite()) level.coerceIn(0f, 1f) else 0.2f
     val bars = 10
     val activeBars = (safeLevel * bars).toInt().coerceIn(1, bars)
@@ -716,7 +1091,7 @@ private fun AudioLevelMeter(level: Float) {
                     .width(4.dp)
                     .height(if (active) 14.dp else 8.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(VibeColors.Accent.copy(alpha = alpha))
+                    .background(barColor.copy(alpha = alpha))
             )
         }
     }

@@ -1,6 +1,7 @@
 package com.vibepad.controller.hid
 
 import com.vibepad.controller.model.IdePreset
+import com.vibepad.controller.model.TerminalAction
 import com.vibepad.controller.model.VibeAction
 
 object HidKeyCodes {
@@ -14,6 +15,7 @@ object HidKeyCodes {
     // Standard USB HID Usage IDs (Page 0x07)
     const val KEY_NONE: Byte = 0x00
     const val KEY_A: Byte = 0x04
+    const val KEY_C: Byte = 0x06
     const val KEY_D: Byte = 0x07
     const val KEY_H: Byte = 0x0B
     const val KEY_K: Byte = 0x0E
@@ -30,6 +32,7 @@ object HidKeyCodes {
     const val KEY_BACKSLASH: Byte = 0x31
     const val KEY_RIGHT_ARROW: Byte = 0x4F
     const val KEY_LEFT_ARROW: Byte = 0x50
+    const val KEY_UP_ARROW: Byte = 0x52
     const val KEY_F13: Byte = 0x68
 
     private val NUMPAD_DIGITS = byteArrayOf(
@@ -130,6 +133,17 @@ object HidKeyCodes {
             VibeAction.TOGGLE_SIDEBAR -> listOf(MOD_LEFT_CTRL to KEY_BACKSLASH)
             VibeAction.VOICE_TOGGLE -> listOf(MOD_CTRL_SHIFT to KEY_D)
             VibeAction.CLEAR_INPUT -> listOf(MOD_LEFT_CTRL to KEY_A, MOD_NONE to KEY_BACKSPACE)
+        }
+    }
+
+
+    fun mapTerminalSequence(action: TerminalAction): List<Pair<Byte, Byte>> {
+        return when (action) {
+            TerminalAction.CTRL_C -> listOf(MOD_LEFT_CTRL to KEY_C)
+            TerminalAction.RERUN_LAST -> listOf(MOD_NONE to KEY_UP_ARROW, MOD_NONE to KEY_ENTER)
+            TerminalAction.CLEAR -> listOf(MOD_LEFT_CTRL to KEY_L)
+            TerminalAction.TAB_COMPLETE -> listOf(MOD_NONE to KEY_TAB)
+            TerminalAction.GIT_STATUS, TerminalAction.GIT_DIFF -> emptyList()
         }
     }
 

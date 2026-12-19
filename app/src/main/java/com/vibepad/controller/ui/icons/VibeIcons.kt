@@ -304,6 +304,71 @@ object VibeIcons {
         }
     }
 
+
+    val Clock: ImageVector by lazy {
+        icon("Clock") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(12f, 3f)
+                curveTo(16.97f, 3f, 21f, 7.03f, 21f, 12f)
+                curveTo(21f, 16.97f, 16.97f, 21f, 12f, 21f)
+                curveTo(7.03f, 21f, 3f, 16.97f, 3f, 12f)
+                curveTo(3f, 7.03f, 7.03f, 3f, 12f, 3f)
+                moveTo(12f, 7f)
+                verticalLineTo(12f)
+                lineTo(15.5f, 14f)
+            }
+        }
+    }
+
+    val MessageSquare: ImageVector by lazy {
+        icon("MessageSquare") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 5f)
+                horizontalLineTo(20f)
+                verticalLineTo(16f)
+                horizontalLineTo(9f)
+                lineTo(4f, 20f)
+                close()
+                moveTo(8f, 9f)
+                horizontalLineTo(16f)
+                moveTo(8f, 12.5f)
+                horizontalLineTo(13f)
+            }
+        }
+    }
+
+    val GitBranch: ImageVector by lazy {
+        icon("GitBranch") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(7f, 4f)
+                verticalLineTo(20f)
+                moveTo(17f, 7f)
+                curveTo(17f, 11f, 13f, 13f, 7f, 14f)
+                moveTo(5f, 4f)
+                horizontalLineTo(9f)
+                moveTo(15f, 7f)
+                horizontalLineTo(19f)
+                moveTo(5f, 20f)
+                horizontalLineTo(9f)
+            }
+        }
+    }
+
+    val RotateCcw: ImageVector by lazy {
+        icon("RotateCcw") {
+            path(stroke = strokeBrush, strokeLineWidth = STROKE, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(4f, 12f)
+                curveTo(4f, 7.58f, 7.58f, 4f, 12f, 4f)
+                curveTo(16.42f, 4f, 20f, 7.58f, 20f, 12f)
+                curveTo(20f, 16.42f, 16.42f, 20f, 12f, 20f)
+                curveTo(9.2f, 20f, 6.8f, 18.5f, 5.4f, 16.3f)
+                moveTo(4f, 7f)
+                verticalLineTo(12f)
+                horizontalLineTo(9f)
+            }
+        }
+    }
+
     private fun icon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

@@ -1,9 +1,8 @@
 """
-VibePad Windows Companion Server v1.3
-- Receives text from Phone Local SenseVoice -> instant clipboard paste
-- Receives raw 16kHz PCM audio -> runs PC Local SenseVoice (sherpa-onnx CPU) -> pastes & echoes transcript
-- Supports horizontal cursor scrubbing (Left/Right), vertical scroll, Backspace, Space,
-  native Left-Shift Microsoft Pinyin CN/EN toggle, and full customizable client shortcuts
+VibePad Windows Companion Server v1.4
+- Hot-reloads hotwords.json for coding term correction, filler cleanup & optional LLM polish
+- Supports Phone Local SenseVoice text, PC Local SenseVoice PCM audio, Prompt Macros,
+  Terminal/Git actions, horizontal cursor scrubbing, vertical scroll, and MS Pinyin Shift toggle
 """
 
 import asyncio
@@ -11,8 +10,9 @@ import base64
 import ctypes
 import json
 import os
-import socket
+import re
 import sys
+import socket
 import threading
 import time
 import urllib.request
@@ -28,8 +28,11 @@ pyautogui.PAUSE = 0.01
 
 HOST = "0.0.0.0"
 PORT = 8765
+SERVER_VERSION = "1.4.0"
 
-MODEL_DIR = Path(__file__).resolve().parent / "models" / "sensevoice-int8"
+BASE_DIR = Path(__file__).resolve().parent
+HOTWORDS_FILE = BASE_DIR / "hotwords.json"
+MODEL_DIR = BASE_DIR / "models" / "sensevoice-int8"
 MODEL_FILE = MODEL_DIR / "model.int8.onnx"
 TOKENS_FILE = MODEL_DIR / "tokens.txt"
 
@@ -40,6 +43,7 @@ MIRROR_URLS = [
 
 recognizer = None
 asr_lock = threading.Lock()
+_hotwords_cache = {"mtime": -1.0, "data": {}}
 
 
 def get_lan_ip() -> str:
@@ -51,6 +55,84 @@ def get_lan_ip() -> str:
         return "127.0.0.1"
 
 
+def load_hotwords_config() -> dict:
+    if not HOTWORDS_FILE.exists():
+        return {}
+    try:
+        mtime = HOTWORDS_FILE.stat().st_mtime
+        if mtime != _hotwords_cache["mtime"]:
+            with open(HOTWORDS_FILE, "r", encoding="utf-8") as f:
+                _hotwords_cache["data"] = json.load(f)
+            _hotwords_cache["mtime"] = mtime
+        return _hotwords_cache["data"]
+    except Exception as e:
+        print(f"[Hotwords] Failed to read hotwords.json: {e}")
+        return _hotwords_cache["data"]
+
+
+def polish_with_llm(text: str, llm_cfg: dict) -> str:
+    api_key = str(llm_cfg.get("api_key", "")).strip()
+    if not llm_cfg.get("enabled") or not api_key:
+        return text
+    base_url = str(llm_cfg.get("base_url", "https://api.deepseek.com/v1")).rstrip("/")
+    model = str(llm_cfg.get("model", "deepseek-chat"))
+    timeout_sec = float(llm_cfg.get("timeout_sec", 4.0))
+    sys_prompt = str(llm_cfg.get("system_prompt", "只修正口语错字和术语，直接返回结果。"))
+
+    payload = json.dumps({
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": text},
+        ],
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            polished = body["choices"][0]["message"]["content"].strip()
+            return polished if polished else text
+    except Exception as e:
+        print(f"[LLM Polish] Fallback to cleaned text ({e})")
+        return text
+
+
+def postprocess_transcript(text: str) -> str:
+    cfg = load_hotwords_config()
+    if not cfg.get("enabled", True):
+        return text
+
+    out = text.strip()
+    for pat in cfg.get("filler_patterns", []):
+        try:
+            out = re.sub(pat, "", out)
+        except re.error:
+            pass
+
+    replacements = cfg.get("replacements", {})
+    # Replace longest keys first to prevent partial overlaps
+    for src in sorted(replacements.keys(), key=len, reverse=True):
+        dst = str(replacements[src])
+        if src:
+            out = out.replace(src, dst)
+
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    llm_cfg = cfg.get("llm_polish", {})
+    if isinstance(llm_cfg, dict) and llm_cfg.get("enabled"):
+        out = polish_with_llm(out, llm_cfg)
+    return out
+
+
 def download_file_with_fallback(filename: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
@@ -59,7 +141,7 @@ def download_file_with_fallback(filename: str, dest: Path) -> None:
         url = f"{base}/{filename}"
         print(f"[Model] Downloading {filename} from {base} ...")
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "VibePad/1.3"})
+            req = urllib.request.Request(url, headers={"User-Agent": f"VibePad/{SERVER_VERSION}"})
             with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
                 total = int(resp.headers.get("Content-Length", "0"))
                 downloaded = 0
@@ -128,7 +210,6 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
 
 
 def tap_left_shift_ms_ime() -> None:
-    """Clean hardware-scancode Left Shift tap for Microsoft Pinyin CN/EN toggle."""
     if os.name == "nt":
         VK_LSHIFT = 0xA0
         SCAN_LSHIFT = 0x2A
@@ -219,6 +300,26 @@ def trigger_key_action(action: str, preset: str = "chat_app") -> str:
         time.sleep(0.03)
         pyautogui.press("backspace")
         return "已全选清空"
+    if action == "term_ctrl_c":
+        pyautogui.hotkey("ctrl", "c")
+        return "终端：Ctrl+C 强停"
+    if action == "term_rerun":
+        pyautogui.press("up")
+        time.sleep(0.04)
+        pyautogui.press("enter")
+        return "终端：重跑上条命令"
+    if action == "term_git_status":
+        paste_text("git status", auto_enter=True)
+        return "终端：git status"
+    if action == "term_git_diff":
+        paste_text("git diff", auto_enter=True)
+        return "终端：git diff"
+    if action == "term_clear":
+        pyautogui.hotkey("ctrl", "l")
+        return "终端：清屏"
+    if action == "term_tab":
+        pyautogui.press("tab")
+        return "终端：Tab 补全"
     if action == "win_h_down":
         pyautogui.hotkey("win", "h")
         return "已启动 Windows 语音输入"
@@ -237,7 +338,12 @@ def trigger_key_action(action: str, preset: str = "chat_app") -> str:
 async def handle_client(ws):
     peer = ws.remote_address
     print(f"[VibePad] Client connected: {peer}")
-    await ws.send(json.dumps({"type": "hello", "pc_asr_ready": recognizer is not None}))
+    await ws.send(json.dumps({
+        "type": "hello",
+        "version": SERVER_VERSION,
+        "pc_asr_ready": recognizer is not None,
+        "capabilities": ["hotwords", "prompt_macro", "terminal_actions"],
+    }))
 
     try:
         async for raw in ws:
@@ -256,10 +362,12 @@ async def handle_client(ws):
             elif msg_type == "text":
                 text = str(data.get("text", "")).strip()
                 auto_enter = bool(data.get("auto_enter", False))
+                skip_pp = bool(data.get("skip_postprocess", False))
                 if text:
-                    print(f"[Text] {text} (enter={auto_enter})")
-                    await asyncio.to_thread(paste_text, text, auto_enter)
-                    await ws.send(json.dumps({"type": "ack", "message": "已粘贴上屏"}))
+                    final_text = text if skip_pp else await asyncio.to_thread(postprocess_transcript, text)
+                    print(f"[Text] {final_text} (enter={auto_enter})")
+                    await asyncio.to_thread(paste_text, final_text, auto_enter)
+                    await ws.send(json.dumps({"type": "ack", "message": "已发送并回车" if auto_enter else "已粘贴上屏"}))
             elif msg_type == "audio_pcm":
                 b64 = str(data.get("pcm_b64", ""))
                 sr = int(data.get("sample_rate", 16000))
@@ -270,12 +378,13 @@ async def handle_client(ws):
                 if b64:
                     pcm_bytes = base64.b64decode(b64)
                     t0 = time.time()
-                    text = await asyncio.to_thread(transcribe_pcm16, pcm_bytes, sr)
+                    raw_text = await asyncio.to_thread(transcribe_pcm16, pcm_bytes, sr)
+                    final_text = await asyncio.to_thread(postprocess_transcript, raw_text) if raw_text else ""
                     cost_ms = int((time.time() - t0) * 1000)
-                    if text:
-                        print(f"[PC-ASR {cost_ms}ms] {text}")
-                        await asyncio.to_thread(paste_text, text, auto_enter)
-                        await ws.send(json.dumps({"type": "transcript", "text": text, "ms": cost_ms}))
+                    if final_text:
+                        print(f"[PC-ASR {cost_ms}ms] {final_text} (enter={auto_enter})")
+                        await asyncio.to_thread(paste_text, final_text, auto_enter)
+                        await ws.send(json.dumps({"type": "transcript", "text": final_text, "ms": cost_ms}))
                     else:
                         await ws.send(json.dumps({"type": "ack", "message": "未识别到有效语音"}))
             elif msg_type == "key":
@@ -301,11 +410,11 @@ async def handle_client(ws):
 
 async def main():
     lan_ip = get_lan_ip()
-    print("=" * 56)
-    print("VibePad v1.3 PC Companion Server (SenseVoice Offline)")
+    print("=" * 58)
+    print(f"VibePad v{SERVER_VERSION} PC Companion Server (SenseVoice + Hotwords)")
     print(f"Address : {lan_ip}:{PORT}")
-    print("Status  : Starting server & loading PC SenseVoice...")
-    print("=" * 56)
+    print(f"Hotwords: {HOTWORDS_FILE.name} (live reload enabled)")
+    print("=" * 58)
 
     threading.Thread(target=init_pc_sensevoice, daemon=True).start()
 

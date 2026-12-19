@@ -6,8 +6,12 @@ import com.vibepad.controller.model.DeckLayoutSize
 import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VoiceEngineMode
+import com.vibepad.controller.model.VoiceHistoryItem
+import org.json.JSONArray
+import org.json.JSONObject
 
 class PrefsStore(context: Context) {
     companion object {
@@ -16,6 +20,7 @@ class PrefsStore(context: Context) {
     }
 
     private val prefs = context.getSharedPreferences("vibepad_prefs", Context.MODE_PRIVATE)
+
 
     var mode: ConnectionMode
         get() = runCatching {
@@ -87,6 +92,77 @@ class PrefsStore(context: Context) {
         set(value) {
             val serialized = value.take(6).joinToString(",") { it.id }
             prefs.edit().putString("custom_slots", serialized).apply()
+        }
+
+    var promptMacros: List<PromptMacro>
+        get() {
+            val raw = prefs.getString("prompt_macros_json", null) ?: return PromptMacro.DEFAULTS
+            return runCatching {
+                val arr = JSONArray(raw)
+                val list = mutableListOf<PromptMacro>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val title = obj.optString("title", "").trim()
+                    val content = obj.optString("content", "").trim()
+                    val autoEnter = obj.optBoolean("auto_enter", false)
+                    if (title.isNotEmpty() && content.isNotEmpty()) {
+                        list += PromptMacro(title, content, autoEnter)
+                    }
+                }
+                if (list.size >= 6) list.take(6) else {
+                    val merged = list.toMutableList()
+                    for (d in PromptMacro.DEFAULTS) {
+                        if (merged.size >= 6) break
+                        merged += d
+                    }
+                    merged
+                }
+            }.getOrDefault(PromptMacro.DEFAULTS)
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.take(6).forEach { m ->
+                arr.put(JSONObject().apply {
+                    put("title", m.title)
+                    put("content", m.content)
+                    put("auto_enter", m.autoEnter)
+                })
+            }
+            prefs.edit().putString("prompt_macros_json", arr.toString()).apply()
+        }
+
+    var voiceHistory: List<VoiceHistoryItem>
+        get() {
+            val raw = prefs.getString("voice_history_json", null) ?: return emptyList()
+            return runCatching {
+                val arr = JSONArray(raw)
+                val list = mutableListOf<VoiceHistoryItem>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val text = obj.optString("text", "")
+                    if (text.isNotBlank()) {
+                        list += VoiceHistoryItem(
+                            id = obj.optLong("id", i.toLong()),
+                            text = text,
+                            timestampMs = obj.optLong("ts", 0L),
+                            source = obj.optString("src", "语音")
+                        )
+                    }
+                }
+                list.take(20)
+            }.getOrDefault(emptyList())
+        }
+        set(value) {
+            val arr = JSONArray()
+            value.take(20).forEach { item ->
+                arr.put(JSONObject().apply {
+                    put("id", item.id)
+                    put("text", item.text)
+                    put("ts", item.timestampMs)
+                    put("src", item.source)
+                })
+            }
+            prefs.edit().putString("voice_history_json", arr.toString()).apply()
         }
 
     var volumeKeyHijack: Boolean

@@ -9,7 +9,7 @@ VibePad 由两块组成：
 
 ## 功能一览
 
-### Android 端（v1.3.0）
+### Android 端（v1.4.0）
 
 - **双模连接**
   - **局域网 WebSocket 模式**：默认地址 `192.168.1.100:8765`（占位默认值，连不上就在 App 设置里改成电脑实际 IP），路径 `/ws`，2.2 秒断线自动重连，显示 RTT 延迟。
@@ -22,12 +22,17 @@ VibePad 由两块组成：
   - 默认 6 键：`退格（长按连删）`、`空格`、`中英切换`（微软拼音 Left Shift，电脑端用 Win32 `keybd_event` 扫描码 `0x2A` 注入）、`新对话`、`停止回答（Esc）`、`切换模型（Ctrl+Shift+M）`。
   - 设置页 13 种预设动作任绑每个槽位，另有 `采纳`、`回输入框`、`换行 Shift+Enter`、`Open Agent`、`开关边栏`、`语音开关 Ctrl+Shift+D`、`全选清空`；内置 4 套客户端预设（对话客户端 / Antigravity / Cursor / VS Code）。
 - **双向「光标与滚轮区」**：横向滑动发送左/右方向键微调光标，纵向滑动控制滚动，单次滑动自动锁定轴向。
+- **v1.4 交互增强**
+  - 按住说话滑动分支：上滑松手 = 取消本次录音（红色反馈），右滑松手 = 识别完自动回车直发（绿色反馈），原地松手 = 按默认设置粘贴/发送。
+  - 三页横滑按键区：第 1 页 4/6 键快捷键；第 2 页 6 个自定义 Prompt 短语宏（标题 / 短语 / 是否自动回车均可改）；第 3 页终端与 Git 专页（Ctrl+C、↑+Enter、git status、git diff、Ctrl+L、Tab）。
+  - 语音历史胶囊（最近 20 条）：顶栏时钟图标展开，支持一键重发粘贴 / 粘贴并回车 / 复制 / 清空。
 - **实体音量键盲操 + 后台保活**：前台接管音量键（按住音量下 = 按住说话，单按音量上 = 回车）；连接、蓝牙与端侧推理托管在 `VibeLinkService` 前台保活服务，`MainActivity` 配置了 `configChanges`，分屏/浮窗/退后台不断连。
 - **视觉规范**：纯黑 OLED 工业风（`#0A0A0A` 画布 / `#151516` 卡片 / `#2E63FF` 单主色 / 零 Emoji 等线宽矢量图标 / `tabular-nums` 等宽数字）。
 
 ### Windows 端
 
-- `server.py`：WebSocket 服务（`0.0.0.0:8765`，`max_size=20MB`），内置 SenseVoice int8 离线识别（`sherpa-onnx` CPU，6 线程），单实例保护（命名互斥量 + 端口检查）。
+- `server.py`：WebSocket 服务（`0.0.0.0:8765`，`max_size=20MB`），内置 SenseVoice int8 离线识别（`sherpa-onnx` CPU，6 线程），热词纠偏 / 口水词清洗（热加载），单实例保护（命名互斥量 + 端口检查）。
+- `hotwords.json`：热词纠偏表与可选 OpenAI 兼容轻量 LLM 润色开关（默认关闭，填 API Key 可启用）。
 - `launcher/panel.py`：PyQt6 面板 —— 启动/停止服务、显示本机可用地址（可一键复制）、模型下载（进度/断点续传/失败换源）、实时日志、最小化到托盘（可单实例，再次打开只会唤起已有面板）。
 
 ## 仓库结构
@@ -39,7 +44,8 @@ VibePad/
 ├── download-aar.bat                  # 本地 Android Studio 构建前拉取 sherpa-onnx AAR
 ├── .github/workflows/build-apk.yml   # 推送到 main 时自动云端构建 Debug APK
 ├── pc-server/
-│   ├── server.py                     # Windows 语音服务（WebSocket + SenseVoice）
+│   ├── server.py                     # Windows 语音服务（WebSocket + SenseVoice + 热词）
+│   ├── hotwords.json                 # 热词纠偏 / 口水词清洗（热加载）
 │   ├── requirements.txt              # websockets / pyautogui / pyperclip / numpy / sherpa-onnx
 │   ├── start.bat                     # 直接启动 server.py
 │   └── launcher/                     # 快捷启动面板（PyQt6）
@@ -65,8 +71,8 @@ VibePad/
 
 | 文件 | 说明 |
 | --- | --- |
-| `VibePad-v1.3.0-android.apk` | 安卓安装包（Android 9+） |
-| `VibePad-PC-Launcher-v1.3.0.zip` | Windows 端：`VibePadPanel.exe` 快捷启动面板 + `pc-server` 源码 |
+| `VibePad-v1.4.0-android.apk` | 安卓安装包（Android 9+） |
+| `VibePad-PC-Launcher-v1.4.0.zip` | Windows 端：`VibePadPanel.exe` 快捷启动面板 + `pc-server` 源码 |
 
 ### Android 端
 
@@ -77,7 +83,7 @@ VibePad/
 
 前置：Python 3.10+（安装时勾选 **Add python.exe to PATH**）。
 
-1. 解压 `VibePad-PC-Launcher-v1.3.0.zip`。
+1. 解压 `VibePad-PC-Launcher-v1.4.0.zip`。
 2. 首次先双击 `pc-server\launcher\start.bat`：自动创建 `pc-server\.venv`、安装依赖并打开面板（只需一次）。
 3. 之后直接双击 `VibePadPanel.exe` 即可打开面板（可最小化到托盘，单实例）。
 4. 面板里点「启动服务」；「语音识别引擎」点「下载模型」（或首次启动服务时自动下载 228 MB 模型，走 hf-mirror）。
@@ -121,7 +127,7 @@ WebSocket：`ws://<PC_IP>:8765/ws`（`max_size = 20MB`）。消息为 JSON：
 
 ### Android
 
-- **云端（推荐）**：push 到 `main` 分支 → GitHub Actions 自动下载 `sherpa-onnx-2.0.4.aar` → `gradle assembleDebug` → 在运行记录底部下载 `VibePad-v1.3-debug-apk` 工件（解压即 `app-debug.apk`）。
+- **云端（推荐）**：push 到 `main` 分支 → GitHub Actions 自动下载 `sherpa-onnx-2.0.4.aar` → `gradle assembleDebug` → 在运行记录底部下载 `VibePad-v1.4-debug-apk` 工件（解压即 `app-debug.apk`）。
 - **本地**：Android Studio（Ladybug 或更新，JDK 17）打开本目录；先运行 `download-aar.bat`（下载 `app/libs/sherpa-onnx.aar`），再 `Build → Build Bundle(s) / APK(s) → Build APK(s)`。
 
 ### Windows 端

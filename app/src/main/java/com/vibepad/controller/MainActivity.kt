@@ -19,8 +19,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.vibepad.controller.model.PttGestureBranch
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.service.VibeLinkService
+import com.vibepad.controller.ui.HistoryBottomSheet
 import com.vibepad.controller.ui.SettingsBottomSheet
 import com.vibepad.controller.ui.VibePadScreen
 import com.vibepad.controller.util.CrashLogger
@@ -50,6 +52,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by VibeLinkService.uiState.collectAsState()
             var showSettings by remember { mutableStateOf(false) }
+            var showHistory by remember { mutableStateOf(false) }
 
             LaunchedEffect(state.keepScreenOn) {
                 applyKeepScreenOn(state.keepScreenOn)
@@ -64,12 +67,21 @@ class MainActivity : ComponentActivity() {
                 onActionTrigger = { action, isRepeat ->
                     VibeLinkService.instance?.triggerAction(action, isRepeat)
                 },
+                onPromptMacroTrigger = { macro ->
+                    VibeLinkService.instance?.triggerPromptMacro(macro)
+                },
+                onTerminalActionTrigger = { action ->
+                    VibeLinkService.instance?.triggerTerminalAction(action)
+                },
                 onPttDown = {
                     if (!hasMicPermission()) requestNeededPermissions()
                     VibeLinkService.instance?.handlePttDown(hasMicPermission())
                 },
-                onPttUp = {
-                    VibeLinkService.instance?.handlePttUp()
+                onPttUp = { branch ->
+                    VibeLinkService.instance?.handlePttUp(branch)
+                },
+                onPttBranchShift = {
+                    VibeLinkService.instance?.hapticBranchShift()
                 },
                 onScrollStep = { delta ->
                     VibeLinkService.instance?.handleScrollStep(delta)
@@ -77,12 +89,25 @@ class MainActivity : ComponentActivity() {
                 onCursorStep = { dir ->
                     VibeLinkService.instance?.handleCursorStep(dir)
                 },
+                onOpenHistory = { showHistory = true },
                 onOpenSettings = {
                     VibeLinkService.instance?.refreshBondedHosts()
                     VibeLinkService.instance?.refreshCrashLog()
                     showSettings = true
                 }
             )
+
+            if (showHistory) {
+                HistoryBottomSheet(
+                    items = state.voiceHistory,
+                    onDismiss = { showHistory = false },
+                    onResend = { item, autoEnter ->
+                        VibeLinkService.instance?.resendHistoryItem(item, autoEnter)
+                        showHistory = false
+                    },
+                    onClearAll = { VibeLinkService.instance?.clearVoiceHistory() }
+                )
+            }
 
             if (showSettings) {
                 SettingsBottomSheet(
@@ -105,6 +130,8 @@ class MainActivity : ComponentActivity() {
                     onDeckLayoutSizeChange = { size -> VibeLinkService.instance?.setDeckLayoutSize(size) },
                     onCustomSlotChange = { idx, act -> VibeLinkService.instance?.updateCustomSlot(idx, act) },
                     onResetCustomSlots = { VibeLinkService.instance?.resetCustomSlots() },
+                    onPromptMacroChange = { idx, macro -> VibeLinkService.instance?.updatePromptMacro(idx, macro) },
+                    onResetPromptMacros = { VibeLinkService.instance?.resetPromptMacros() },
                     onVolumeHijackChange = { enabled -> VibeLinkService.instance?.setVolumeHijack(enabled) },
                     onAutoEnterChange = { enabled -> VibeLinkService.instance?.setAutoEnter(enabled) },
                     onKeepScreenOnChange = { enabled -> VibeLinkService.instance?.setKeepScreenOn(enabled) },
@@ -132,7 +159,7 @@ class MainActivity : ComponentActivity() {
                     if (!hasMicPermission()) requestNeededPermissions()
                     VibeLinkService.instance?.handlePttDown(hasMicPermission())
                 } else if (event.action == KeyEvent.ACTION_UP) {
-                    VibeLinkService.instance?.handlePttUp()
+                    VibeLinkService.instance?.handlePttUp(PttGestureBranch.NORMAL)
                 }
                 return true
             }

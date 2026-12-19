@@ -1,0 +1,36 @@
+{
+  "enabled": true,
+  "replacements": {
+    "微丝扣": "VS Code",
+    "微思扣": "VS Code",
+    "维斯扣": "VS Code",
+    "科瑟": "Cursor",
+    "吉特哈布": "GitHub",
+    "给特哈布": "GitHub",
+    "吉特": "git",
+    "派森": "Python",
+    "杰森": "JSON",
+    "阿皮爱": "API",
+    "威布索克特": "WebSocket",
+    "瑞艾克特": "React",
+    "考特林": "Kotlin",
+    "康波斯": "Compose",
+    "安卓": "Android",
+    "蓝牙海德": "蓝牙 HID",
+    "普朗普特": "Prompt",
+    "艾金特": "Agent",
+    "迪夫": "Diff"
+  },
+  "filler_patterns": [
+    "^(呃+|嗯+|啊+|那个|就是说|然后呢)[，,、\\s]*",
+    "[，,、\\s]+(呃+|嗯+|那个|就是说)(?=[，,、\\s])"
+  ],
+  "llm_polish": {
+    "enabled": false,
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "timeout_sec": 4.0,
+    "system_prompt": "你是程序员语音听写纠错助手。只修正明显同音错字、代码术语大小写与多余口头禅，严格保持原意与简洁度，直接输出修正后的文本，不要解释。"
+  }
+}

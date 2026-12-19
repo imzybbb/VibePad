@@ -23,9 +23,13 @@ import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PromptMacro
+import com.vibepad.controller.model.PttGestureBranch
+import com.vibepad.controller.model.TerminalAction
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VibeUiState
 import com.vibepad.controller.model.VoiceEngineMode
+import com.vibepad.controller.model.VoiceHistoryItem
 import com.vibepad.controller.network.LanWebSocketClient
 import com.vibepad.controller.util.HapticEngine
 import com.vibepad.controller.voice.LocalSenseVoiceEngine
@@ -98,6 +102,8 @@ class VibeLinkService : Service() {
             idePreset = prefs.idePreset,
             deckLayoutSize = prefs.deckLayoutSize,
             customSlots = prefs.customSlots,
+            promptMacros = prefs.promptMacros,
+            voiceHistory = prefs.voiceHistory,
             volumeKeyHijack = prefs.volumeKeyHijack,
             autoEnterAfterVoice = prefs.autoEnterAfterVoice,
             keepScreenOn = prefs.keepScreenOn,
@@ -133,6 +139,7 @@ class VibeLinkService : Service() {
                 updateNotification()
             },
             onRemoteTranscript = { text ->
+                recordHistory(text, "电脑引擎")
                 _uiState.update {
                     it.copy(
                         isTranscribing = false,
@@ -188,17 +195,14 @@ class VibeLinkService : Service() {
     }
 
     fun switchMode(newMode: ConnectionMode) {
-        if (_uiState.value.isPttActive) handlePttUp()
+        if (_uiState.value.isPttActive) handlePttUp(PttGestureBranch.CANCEL)
         prefs.mode = newMode
         _uiState.update { it.copy(mode = newMode, statusNotice = "") }
-        if (newMode == ConnectionMode.BLUETOOTH_HID) {
-            initBluetooth()
-        }
+        if (newMode == ConnectionMode.BLUETOOTH_HID) initBluetooth()
         updateNotification()
     }
 
     fun connectBtHost(address: String) = hidController.connectHost(address)
-
     fun disconnectBt() = hidController.disconnectHost()
 
     fun connectLan(host: String, port: Int) {
@@ -235,9 +239,7 @@ class VibeLinkService : Service() {
     }
 
     fun startModelDownload() = localAsr.downloadModelAsync(_uiState.value.modelMirror)
-
     fun cancelModelDownload() = localAsr.cancelDownload()
-
     fun deleteLocalModel() = localAsr.deleteModel()
 
     fun setIdePreset(preset: IdePreset) {
@@ -261,6 +263,22 @@ class VibeLinkService : Service() {
     fun resetCustomSlots() {
         prefs.customSlots = VibeAction.DEFAULT_SLOTS
         _uiState.update { it.copy(customSlots = VibeAction.DEFAULT_SLOTS) }
+    }
+
+    fun updatePromptMacro(index: Int, macro: PromptMacro) {
+        val current = _uiState.value.promptMacros.toMutableList()
+        if (index !in current.indices) return
+        val cleanTitle = macro.title.trim().ifEmpty { "短语 ${index + 1}" }
+        val cleanContent = macro.content.trim()
+        if (cleanContent.isEmpty()) return
+        current[index] = PromptMacro(cleanTitle, cleanContent, macro.autoEnter)
+        prefs.promptMacros = current
+        _uiState.update { it.copy(promptMacros = current) }
+    }
+
+    fun resetPromptMacros() {
+        prefs.promptMacros = PromptMacro.DEFAULTS
+        _uiState.update { it.copy(promptMacros = PromptMacro.DEFAULTS) }
     }
 
     fun setVolumeHijack(enabled: Boolean) {
@@ -287,6 +305,13 @@ class VibeLinkService : Service() {
         _uiState.update { it.copy(lastCrashLog = "") }
     }
 
+    fun clearVoiceHistory() {
+        prefs.voiceHistory = emptyList()
+        _uiState.update { it.copy(voiceHistory = emptyList(), statusNotice = "已清空语音历史") }
+    }
+
+    fun hapticBranchShift() = haptics.cursorTick()
+
     fun triggerAction(action: VibeAction, isRepeat: Boolean = false) {
         val state = _uiState.value
         when {
@@ -312,6 +337,87 @@ class VibeLinkService : Service() {
                     if (state.mode == ConnectionMode.BLUETOOTH_HID) "请先连接已配对蓝牙主机" else "请先连接局域网桌面服务"
                 }
             )
+        }
+    }
+
+    fun triggerPromptMacro(macro: PromptMacro) {
+        haptics.confirm()
+        sendVerbatimText(macro.content, macro.autoEnter, "短语宏：${macro.title}")
+    }
+
+    fun resendHistoryItem(item: VoiceHistoryItem, autoEnter: Boolean) {
+        haptics.confirm()
+        sendVerbatimText(item.text, autoEnter, if (autoEnter) "历史重发并回车" else "历史重发已粘贴")
+    }
+
+    private fun sendVerbatimText(text: String, autoEnter: Boolean, label: String) {
+        val state = _uiState.value
+        _uiState.update { it.copy(transcriptPreview = text) }
+
+        when (state.mode) {
+            ConnectionMode.LAN_WS -> {
+                val ok = lanClient.sendText(text, autoEnter, skipPostprocess = true)
+                _uiState.update {
+                    it.copy(
+                        actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                        statusNotice = if (ok) label else "局域网未连接，无法发送文本"
+                    )
+                }
+            }
+            ConnectionMode.BLUETOOTH_HID -> {
+                copyToPhoneClipboard(text)
+                if (state.btStatus != LinkStatus.CONNECTED) {
+                    _uiState.update { it.copy(statusNotice = "蓝牙未连接，文本已复制到手机剪贴板") }
+                    return
+                }
+                hidController.typeTextAsync(text, autoEnter, state.hidExperimentalGbk) { res ->
+                    val notice = if (res.skippedNonAscii == 0) {
+                        "$label（蓝牙已键入 ${res.typedCount} 字符）"
+                    } else {
+                        "纯蓝牙 HID 无法直打中文短语，建议切换局域网模式"
+                    }
+                    _uiState.update { it.copy(actionCount = it.actionCount + 1, statusNotice = notice) }
+                }
+            }
+        }
+    }
+
+    fun triggerTerminalAction(action: TerminalAction) {
+        val state = _uiState.value
+        if (action == TerminalAction.CTRL_C) haptics.reject() else haptics.confirm()
+
+        when (state.mode) {
+            ConnectionMode.LAN_WS -> {
+                val ok = lanClient.sendTerminalAction(action)
+                _uiState.update {
+                    it.copy(
+                        actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                        statusNotice = if (ok) "终端：${action.label}" else "请先连接局域网桌面服务"
+                    )
+                }
+            }
+            ConnectionMode.BLUETOOTH_HID -> {
+                if (state.btStatus != LinkStatus.CONNECTED) {
+                    _uiState.update { it.copy(statusNotice = "请先连接已配对蓝牙主机") }
+                    return
+                }
+                val cmd = action.commandText
+                if (cmd != null) {
+                    hidController.typeTextAsync(cmd, autoEnter = true, experimentalGbk = false) {
+                        _uiState.update {
+                            it.copy(actionCount = it.actionCount + 1, statusNotice = "蓝牙终端：$cmd")
+                        }
+                    }
+                } else {
+                    val ok = hidController.sendKeySequence(HidKeyCodes.mapTerminalSequence(action))
+                    _uiState.update {
+                        it.copy(
+                            actionCount = if (ok) it.actionCount + 1 else it.actionCount,
+                            statusNotice = if (ok) "终端：${action.label}" else "蓝牙发送失败"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -396,11 +502,10 @@ class VibeLinkService : Service() {
         return true
     }
 
-    fun handlePttUp() {
+    fun handlePttUp(branch: PttGestureBranch = PttGestureBranch.NORMAL) {
         val state = _uiState.value
         if (!state.isPttActive) return
 
-        haptics.pttUp()
         pttTimerJob?.cancel()
         _uiState.update { it.copy(isPttActive = false, audioLevel = 0f) }
 
@@ -410,6 +515,14 @@ class VibeLinkService : Service() {
             else -> true
         }
 
+        if (branch == PttGestureBranch.CANCEL) {
+            haptics.reject()
+            if (usedMic) recorder.stop() else sendHotkeyUp(state)
+            _uiState.update { it.copy(statusNotice = "已取消本次录音") }
+            return
+        }
+
+        haptics.pttUp()
         if (!usedMic) {
             sendHotkeyUp(state)
             return
@@ -421,6 +534,11 @@ class VibeLinkService : Service() {
             return
         }
 
+        val effectiveAutoEnter = when (branch) {
+            PttGestureBranch.SEND_ENTER -> true
+            else -> state.autoEnterAfterVoice
+        }
+
         when (state.voiceEngine) {
             VoiceEngineMode.PHONE_LOCAL -> {
                 _uiState.update { it.copy(isTranscribing = true, statusNotice = "手机端 SenseVoice 识别中") }
@@ -429,13 +547,14 @@ class VibeLinkService : Service() {
                     val text = localAsr.transcribe(audio.floatSamples, audio.sampleRate)
                     val costMs = System.currentTimeMillis() - t0
                     scope.launch(Dispatchers.Main.immediate) {
-                        handleLocalTranscript(text, costMs)
+                        handleLocalTranscript(text, costMs, effectiveAutoEnter)
                     }
                 }
             }
             VoiceEngineMode.PC_LOCAL -> {
-                _uiState.update { it.copy(isTranscribing = true, statusNotice = "音频已发送至电脑端识别") }
-                val ok = lanClient.sendPcmAudio(audio.pcm16LeBytes, audio.sampleRate, state.autoEnterAfterVoice)
+                val tag = if (effectiveAutoEnter) "音频已发往电脑（识别后自动发送）" else "音频已发往电脑端识别"
+                _uiState.update { it.copy(isTranscribing = true, statusNotice = tag) }
+                val ok = lanClient.sendPcmAudio(audio.pcm16LeBytes, audio.sampleRate, effectiveAutoEnter)
                 if (!ok) {
                     _uiState.update {
                         it.copy(isTranscribing = false, statusNotice = "局域网未连接，无法发送音频给电脑")
@@ -446,22 +565,24 @@ class VibeLinkService : Service() {
         }
     }
 
-    private fun handleLocalTranscript(text: String, costMs: Long) {
+    private fun handleLocalTranscript(text: String, costMs: Long, autoEnter: Boolean) {
         val state = _uiState.value
         if (text.isBlank()) {
             _uiState.update { it.copy(isTranscribing = false, statusNotice = "未识别到有效语音") }
             return
         }
 
+        recordHistory(text, "手机引擎")
         _uiState.update { it.copy(isTranscribing = false, transcriptPreview = text) }
 
         when (state.mode) {
             ConnectionMode.LAN_WS -> {
-                val sent = lanClient.sendText(text, state.autoEnterAfterVoice)
+                val sent = lanClient.sendText(text, autoEnter, skipPostprocess = false)
+                val suffix = if (autoEnter) "已发送" else "已粘贴"
                 _uiState.update {
                     it.copy(
                         actionCount = if (sent) it.actionCount + 1 else it.actionCount,
-                        statusNotice = if (sent) "端侧识别 ${costMs} ms · 已粘贴上屏" else "端侧识别完成（局域网未连接）"
+                        statusNotice = if (sent) "端侧识别 ${costMs} ms · $suffix" else "端侧识别完成（局域网未连接）"
                     )
                 }
             }
@@ -471,11 +592,7 @@ class VibeLinkService : Service() {
                     _uiState.update { it.copy(statusNotice = "端侧识别 ${costMs} ms（蓝牙未连接，已复制）") }
                     return
                 }
-                hidController.typeTextAsync(
-                    text = text,
-                    autoEnter = state.autoEnterAfterVoice,
-                    experimentalGbk = state.hidExperimentalGbk
-                ) { res ->
+                hidController.typeTextAsync(text, autoEnter, state.hidExperimentalGbk) { res ->
                     val notice = when {
                         res.skippedNonAscii == 0 -> "端侧识别 ${costMs} ms · 蓝牙已键入 ${res.typedCount} 字符"
                         res.typedCount > 0 -> "蓝牙已键入 ${res.typedCount} 个英文字符，${res.skippedNonAscii} 个中文已留预览"
@@ -487,6 +604,16 @@ class VibeLinkService : Service() {
                 }
             }
         }
+    }
+
+    private fun recordHistory(text: String, source: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val item = VoiceHistoryItem(id = now, text = cleaned, timestampMs = now, source = source)
+        val updated = (listOf(item) + _uiState.value.voiceHistory.filterNot { it.text == cleaned }).take(20)
+        prefs.voiceHistory = updated
+        _uiState.update { it.copy(voiceHistory = updated) }
     }
 
     private fun sendHotkeyDown(state: VibeUiState) {
@@ -515,9 +642,7 @@ class VibeLinkService : Service() {
                     HotkeyTarget.F13 -> hidController.sendKeyRelease()
                 }
             }
-            ConnectionMode.LAN_WS -> {
-                lanClient.sendHotkeyPtt(state.hotkeyTarget, pressed = false)
-            }
+            ConnectionMode.LAN_WS -> lanClient.sendHotkeyPtt(state.hotkeyTarget, pressed = false)
         }
     }
 

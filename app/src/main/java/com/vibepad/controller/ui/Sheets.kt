@@ -51,7 +51,9 @@ import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
 import com.vibepad.controller.model.ModelDownloadState
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.VibeAction
+import com.vibepad.controller.model.VoiceHistoryItem
 import com.vibepad.controller.model.VibeUiState
 import com.vibepad.controller.model.VoiceEngineMode
 import com.vibepad.controller.ui.icons.VibeIcons
@@ -59,6 +61,9 @@ import com.vibepad.controller.ui.theme.VibeColors
 import com.vibepad.controller.ui.theme.VibeRadius
 import com.vibepad.controller.ui.theme.VibeSpacing
 import com.vibepad.controller.ui.theme.VibeTypography
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +87,8 @@ fun SettingsBottomSheet(
     onDeckLayoutSizeChange: (DeckLayoutSize) -> Unit,
     onCustomSlotChange: (Int, VibeAction) -> Unit,
     onResetCustomSlots: () -> Unit,
+    onPromptMacroChange: (Int, PromptMacro) -> Unit,
+    onResetPromptMacros: () -> Unit,
     onVolumeHijackChange: (Boolean) -> Unit,
     onAutoEnterChange: (Boolean) -> Unit,
     onKeepScreenOnChange: (Boolean) -> Unit,
@@ -91,6 +98,10 @@ fun SettingsBottomSheet(
     var hostInput by remember(state.lanHost) { mutableStateOf(state.lanHost) }
     var portInput by remember(state.lanPort) { mutableStateOf(state.lanPort.toString()) }
     var editingSlotIndex by remember { mutableStateOf<Int?>(null) }
+    var editingMacroIndex by remember { mutableStateOf<Int?>(null) }
+    var macroTitleDraft by remember { mutableStateOf("") }
+    var macroContentDraft by remember { mutableStateOf("") }
+    var macroAutoEnterDraft by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
 
     ModalBottomSheet(
@@ -435,6 +446,148 @@ fun SettingsBottomSheet(
                     }
                 }
 
+                // 2.5 Custom Prompt Macros Editor
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SectionLabel("自定义 Prompt 短语宏（第 2 页）")
+                    Text(
+                        text = "恢复默认",
+                        style = VibeTypography.MicroLabel.copy(color = VibeColors.Accent),
+                        modifier = Modifier.clickable {
+                            editingMacroIndex = null
+                            onResetPromptMacros()
+                        }
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(VibeRadius.Control))
+                        .background(VibeColors.ElevatedL2)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
+                ) {
+                    Text(
+                        text = "点击任意短语槽位自定义标题、内容与是否自动回车",
+                        style = VibeTypography.MicroLabel
+                    )
+                    val macroRows = state.promptMacros.indices.chunked(2)
+                    Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+                        macroRows.forEach { rowIndices ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                            ) {
+                                rowIndices.forEach { idx ->
+                                    val macro = state.promptMacros[idx]
+                                    val selected = editingMacroIndex == idx
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(VibeRadius.Badge))
+                                            .background(if (selected) VibeColors.AccentSurface else VibeColors.SurfaceL1)
+                                            .border(
+                                                1.dp,
+                                                if (selected) VibeColors.Accent else VibeColors.Hairline,
+                                                RoundedCornerShape(VibeRadius.Badge)
+                                            )
+                                            .clickable {
+                                                if (selected) {
+                                                    editingMacroIndex = null
+                                                } else {
+                                                    editingMacroIndex = idx
+                                                    macroTitleDraft = macro.title
+                                                    macroContentDraft = macro.content
+                                                    macroAutoEnterDraft = macro.autoEnter
+                                                }
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}. ${macro.title}",
+                                            style = VibeTypography.Body.copy(color = VibeColors.TextPrimary),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = macro.content,
+                                            style = VibeTypography.MicroLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val activeMacroIdx = editingMacroIndex
+                    if (activeMacroIdx != null && activeMacroIdx in state.promptMacros.indices) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(VibeRadius.Badge))
+                                .background(VibeColors.SurfaceL1)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                        ) {
+                            Text(
+                                text = "编辑短语 ${activeMacroIdx + 1}",
+                                style = VibeTypography.MicroLabel.copy(color = VibeColors.TextPrimary)
+                            )
+                            DarkInputField(
+                                value = macroTitleDraft,
+                                onValueChange = { macroTitleDraft = it },
+                                placeholder = "短语按钮标题（建议 2-6 字）",
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            DarkInputField(
+                                value = macroContentDraft,
+                                onValueChange = { macroContentDraft = it },
+                                placeholder = "点击后粘贴到电脑的完整 Prompt 内容",
+                                singleLine = false,
+                                modifier = Modifier.fillMaxWidth().height(80.dp)
+                            )
+                            ToggleRow(
+                                title = "粘贴后自动回车发送",
+                                subtitle = "关闭时仅粘贴进输入框便于补充上下文",
+                                checked = macroAutoEnterDraft,
+                                onCheckedChange = { macroAutoEnterDraft = it }
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                            ) {
+                                ActionPillButton(
+                                    text = "取消",
+                                    accent = false,
+                                    onClick = { editingMacroIndex = null },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ActionPillButton(
+                                    text = "保存短语",
+                                    accent = true,
+                                    onClick = {
+                                        if (macroContentDraft.isNotBlank()) {
+                                            onPromptMacroChange(
+                                                activeMacroIdx,
+                                                PromptMacro(macroTitleDraft, macroContentDraft, macroAutoEnterDraft)
+                                            )
+                                            editingMacroIndex = null
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 3. Voice Engine Selector
                 SectionLabel("语音识别引擎")
                 Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
@@ -751,6 +904,7 @@ private fun DarkInputField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
+    singleLine: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -758,7 +912,7 @@ private fun DarkInputField(
             .clip(RoundedCornerShape(VibeRadius.Control))
             .background(VibeColors.ElevatedL2)
             .padding(horizontal = 14.dp, vertical = 12.dp),
-        contentAlignment = Alignment.CenterStart
+        contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart
     ) {
         if (value.isEmpty()) {
             Text(text = placeholder, style = VibeTypography.Body.copy(color = VibeColors.TextTertiary))
@@ -766,7 +920,7 @@ private fun DarkInputField(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            singleLine = true,
+            singleLine = singleLine,
             textStyle = VibeTypography.TabularMetric.copy(color = VibeColors.TextPrimary),
             cursorBrush = SolidColor(VibeColors.Accent),
             modifier = Modifier.fillMaxWidth()
@@ -809,5 +963,183 @@ private fun ToggleRow(
                 uncheckedBorderColor = VibeColors.Hairline
             )
         )
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HistoryBottomSheet(
+    items: List<VoiceHistoryItem>,
+    onDismiss: () -> Unit,
+    onResend: (VoiceHistoryItem, Boolean) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val clipboard = LocalClipboardManager.current
+    val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = VibeColors.SurfaceL1,
+        dragHandle = null,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.78f)
+                .navigationBarsPadding()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp, bottom = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(VibeColors.HandleGray)
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = VibeSpacing.Outer, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                ) {
+                    Text(text = "语音转写历史", style = VibeTypography.BrandTitle)
+                    Text(text = "${items.size} / 20", style = VibeTypography.MonoBadge)
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                ) {
+                    if (items.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(VibeRadius.Badge))
+                                .background(VibeColors.ElevatedL2)
+                                .clickable(onClick = onClearAll)
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = "清空", style = VibeTypography.MicroLabel)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(VibeRadius.Control))
+                            .background(VibeColors.ElevatedL2)
+                            .clickable(onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = VibeIcons.Close,
+                            contentDescription = "关闭历史",
+                            tint = VibeColors.TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(VibeColors.Hairline)
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = VibeSpacing.Outer, vertical = VibeSpacing.Section),
+                verticalArrangement = Arrangement.spacedBy(VibeSpacing.Compact)
+            ) {
+                if (items.isEmpty()) {
+                    Text(
+                        text = "暂无转写记录，使用本地或电脑引擎语音输入后将自动保存最近 20 条",
+                        style = VibeTypography.Body
+                    )
+                } else {
+                    items.forEach { item ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(VibeRadius.Control))
+                                .background(VibeColors.ElevatedL2)
+                                .clickable { onResend(item, false) }
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(text = item.source, style = VibeTypography.MicroLabel)
+                                Text(
+                                    text = if (item.timestampMs > 0L) timeFmt.format(Date(item.timestampMs)) else "--:--:--",
+                                    style = VibeTypography.MonoBadge
+                                )
+                            }
+                            Text(
+                                text = item.text,
+                                style = VibeTypography.Body.copy(color = VibeColors.TextPrimary),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(VibeRadius.Badge))
+                                        .background(VibeColors.SurfaceL1)
+                                        .clickable { onResend(item, false) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(text = "粘贴上屏", style = VibeTypography.MicroLabel.copy(color = VibeColors.TextPrimary))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(VibeRadius.Badge))
+                                        .background(VibeColors.AccentSurface)
+                                        .clickable { onResend(item, true) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(text = "粘贴并回车", style = VibeTypography.MicroLabel.copy(color = VibeColors.Accent))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(VibeRadius.Badge))
+                                        .background(VibeColors.SurfaceL1)
+                                        .clickable { clipboard.setText(AnnotatedString(item.text)) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(text = "复制", style = VibeTypography.MicroLabel)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

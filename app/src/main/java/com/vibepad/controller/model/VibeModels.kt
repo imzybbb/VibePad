@@ -54,6 +54,50 @@ enum class ActionDotKind {
     NEGATIVE
 }
 
+enum class PttGestureBranch {
+    NORMAL,
+    CANCEL,
+    SEND_ENTER
+}
+
+data class PromptMacro(
+    val title: String,
+    val content: String,
+    val autoEnter: Boolean = false
+) {
+    companion object {
+        val DEFAULTS: List<PromptMacro> = listOf(
+            PromptMacro("分析原因", "先分析根本原因，不要直接修改代码", false),
+            PromptMacro("仅改关键", "只修改关键代码，不要全量重写", false),
+            PromptMacro("补充测试", "为刚才的改动补充单元测试并验证", false),
+            PromptMacro("解释报错", "解释这段报错的原因并给出修复方案", false),
+            PromptMacro("精简重构", "重构这段代码，提升可读性并保持逻辑不变", false),
+            PromptMacro("检查边界", "检查边界条件和潜在的空指针或并发隐患", false)
+        )
+    }
+}
+
+data class VoiceHistoryItem(
+    val id: Long,
+    val text: String,
+    val timestampMs: Long,
+    val source: String
+)
+
+enum class TerminalAction(
+    val id: String,
+    val label: String,
+    val hint: String,
+    val commandText: String? = null
+) {
+    CTRL_C("term_ctrl_c", "强停进程", "Ctrl+C"),
+    RERUN_LAST("term_rerun", "重跑上条", "Up+Enter"),
+    GIT_STATUS("term_git_status", "git status", "git status", "git status"),
+    GIT_DIFF("term_git_diff", "git diff", "git diff", "git diff"),
+    CLEAR("term_clear", "清屏", "Ctrl+L"),
+    TAB_COMPLETE("term_tab", "补全", "Tab")
+}
+
 enum class VibeAction(
     val id: String,
     val label: String,
@@ -154,6 +198,8 @@ data class VibeUiState(
     val idePreset: IdePreset = IdePreset.CHAT_APP,
     val deckLayoutSize: DeckLayoutSize = DeckLayoutSize.SIX,
     val customSlots: List<VibeAction> = VibeAction.DEFAULT_SLOTS,
+    val promptMacros: List<PromptMacro> = PromptMacro.DEFAULTS,
+    val voiceHistory: List<VoiceHistoryItem> = emptyList(),
     val volumeKeyHijack: Boolean = true,
     val autoEnterAfterVoice: Boolean = false,
     val keepScreenOn: Boolean = true,

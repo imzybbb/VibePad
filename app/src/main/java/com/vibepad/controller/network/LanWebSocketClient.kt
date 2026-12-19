@@ -6,6 +6,7 @@ import android.util.Base64
 import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
+import com.vibepad.controller.model.TerminalAction
 import com.vibepad.controller.model.VibeAction
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -169,13 +170,21 @@ class LanWebSocketClient(
         })
     }
 
-    fun sendText(text: String, autoEnter: Boolean): Boolean {
+    fun sendTerminalAction(action: TerminalAction): Boolean {
+        return sendJson(JSONObject().apply {
+            put("type", "key")
+            put("action", action.id)
+        })
+    }
+
+    fun sendText(text: String, autoEnter: Boolean, skipPostprocess: Boolean = false): Boolean {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return false
         return sendJson(JSONObject().apply {
             put("type", "text")
             put("text", cleaned)
             put("auto_enter", autoEnter)
+            put("skip_postprocess", skipPostprocess)
         })
     }
 
