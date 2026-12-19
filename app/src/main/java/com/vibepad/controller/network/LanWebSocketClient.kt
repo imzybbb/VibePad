@@ -15,6 +15,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -288,7 +289,7 @@ class LanWebSocketClient(
             packet[6] = (srKhz and 0xFF).toByte()
             packet[7] = ((srKhz shr 8) and 0xFF).toByte()
             System.arraycopy(pcm16LeBytes, 0, packet, 8, pcm16LeBytes.size)
-            return ws.send(ByteString.of(packet, 0, packet.size))
+            return ws.send(packet.toByteString())
         }
 
         val encoded = Base64.encodeToString(pcm16LeBytes, Base64.NO_WRAP)
