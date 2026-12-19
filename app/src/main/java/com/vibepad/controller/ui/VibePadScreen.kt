@@ -1,6 +1,9 @@
 package com.vibepad.controller.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -997,15 +1000,16 @@ private fun PrimaryThumbDeck(
         activeBranch == PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
         else -> VibeColors.Accent
     }
-    val pttBg by animateColorAsState(targetValue = pttTargetBg, animationSpec = tween(120), label = "pttBg")
-    val pttBorder by animateColorAsState(targetValue = pttTargetBorder, animationSpec = tween(120), label = "pttBorder")
+    val pttAnimMs = if (state.isPttActive) 50 else 160
+    val pttBg by animateColorAsState(targetValue = pttTargetBg, animationSpec = tween(pttAnimMs), label = "pttBg")
+    val pttBorder by animateColorAsState(targetValue = pttTargetBorder, animationSpec = tween(pttAnimMs), label = "pttBorder")
     val sendBg by animateColorAsState(
         targetValue = if (sendPressed || (state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER)) {
             VibeColors.ElevatedL2
         } else {
             VibeColors.SurfaceL1
         },
-        animationSpec = tween(90),
+        animationSpec = tween(if (sendPressed) 50 else 140),
         label = "sendBg"
     )
 
@@ -1023,6 +1027,7 @@ private fun PrimaryThumbDeck(
                 .pointerInput(slideThresholdPx) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
                         val startPos = down.position
                         var currentBranch = PttGestureBranch.NORMAL
                         activeBranch = PttGestureBranch.NORMAL
@@ -1095,23 +1100,32 @@ private fun PrimaryThumbDeck(
                 )
             }
 
-            if (state.isPttActive) {
-                Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
-                    Text(
-                        text = formatTimer(state.pttDurationMs),
-                        style = VibeTypography.TabularTimer
-                    )
-                    AudioLevelMeter(
-                        level = state.audioLevel,
-                        barColor = when (activeBranch) {
-                            PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
-                            PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
-                            PttGestureBranch.NORMAL -> VibeColors.Accent
-                        }
-                    )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.isPttActive,
+                    enter = fadeIn(animationSpec = tween(55)),
+                    exit = fadeOut(animationSpec = tween(150))
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+                        Text(
+                            text = formatTimer(state.pttDurationMs),
+                            style = VibeTypography.TabularTimer
+                        )
+                        AudioLevelMeter(
+                            level = state.audioLevel,
+                            barColor = when (activeBranch) {
+                                PttGestureBranch.CANCEL -> VibeColors.SemanticNegative
+                                PttGestureBranch.SEND_ENTER -> VibeColors.SemanticPositive
+                                PttGestureBranch.NORMAL -> VibeColors.Accent
+                            }
+                        )
+                    }
                 }
-            } else {
-                Spacer(modifier = Modifier.height(4.dp))
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Micro)) {

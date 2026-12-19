@@ -7,7 +7,9 @@ import android.media.MediaRecorder
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 data class RecordedAudio(
@@ -17,52 +19,79 @@ data class RecordedAudio(
 )
 
 class PcmAudioRecorder(
-    private val onRmsLevel: (Float) -> Unit
+    private val onRmsLevel: (sessionId: Long, level: Float) -> Unit
 ) {
     companion object {
         const val SAMPLE_RATE = 16000
-        private const val FRAME_SAMPLES = 320 // 20ms at 16kHz
-        private const val PAD_FRAMES = 8      // 160ms padding before/after speech
+        private const val READ_CHUNK_SHORTS = 320 // 20ms chunks for fast stop & 50fps meter
+        private const val FRAME_SAMPLES = 320     // 20ms at 16kHz
+        private const val PAD_FRAMES = 8          // 160ms padding before/after speech
         private const val SPEECH_RMS_THRESHOLD = 0.012f
     }
 
-    private val recording = AtomicBoolean(false)
-    private var workerThread: Thread? = null
-    private val pcmBuffer = ByteArrayOutputStream()
+    private val audioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VibePad-AudioWorker").apply {
+            priority = Thread.NORM_PRIORITY + 1
+        }
+    }
 
+    private val activeSessionId = AtomicLong(0L)
+    private val finishCallbacks = ConcurrentHashMap<Long, (RecordedAudio) -> Unit>()
+
+    /**
+     * Non-blocking start: immediately claims sessionId and queues AudioRecord setup on background thread.
+     * Never blocks the UI thread even under rapid tap spamming.
+     */
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
-        if (recording.get()) return true
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(3200)
+    fun startSession(
+        sessionId: Long,
+        onOpenFailed: (Long) -> Unit
+    ) {
+        activeSessionId.set(sessionId)
+        audioExecutor.execute {
+            if (activeSessionId.get() != sessionId) {
+                deliverEmptyIfRequested(sessionId)
+                return@execute
+            }
 
-        val audioRecord = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            val minBuf = AudioRecord.getMinBufferSize(
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        }.getOrNull() ?: return false
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(3200)
 
-        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { audioRecord.release() }
-            return false
-        }
+            val audioRecord = runCatching {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+            }.getOrNull()
 
-        synchronized(pcmBuffer) { pcmBuffer.reset() }
-        recording.set(true)
+            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                runCatching { audioRecord?.release() }
+                if (activeSessionId.compareAndSet(sessionId, 0L)) {
+                    onOpenFailed(sessionId)
+                }
+                deliverEmptyIfRequested(sessionId)
+                return@execute
+            }
 
-        workerThread = Thread({
-            val shortChunk = ShortArray(1024)
-            val byteChunk = ByteArray(shortChunk.size * 2)
+            if (activeSessionId.get() != sessionId) {
+                runCatching { audioRecord.release() }
+                deliverEmptyIfRequested(sessionId)
+                return@execute
+            }
+
+            val localPcm = ByteArrayOutputStream(SAMPLE_RATE * 2)
+            val shortChunk = ShortArray(READ_CHUNK_SHORTS)
+            val byteChunk = ByteArray(READ_CHUNK_SHORTS * 2)
+
             try {
                 audioRecord.startRecording()
-                while (recording.get()) {
+                while (activeSessionId.get() == sessionId) {
                     val read = audioRecord.read(shortChunk, 0, shortChunk.size)
                     if (read > 0) {
                         var sumSq = 0.0
@@ -72,36 +101,63 @@ class PcmAudioRecorder(
                             byteChunk[i * 2] = (s and 0xFF).toByte()
                             byteChunk[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
                         }
-                        synchronized(pcmBuffer) {
-                            pcmBuffer.write(byteChunk, 0, read * 2)
-                        }
+                        localPcm.write(byteChunk, 0, read * 2)
                         val rms = sqrt(sumSq / read) / 32768.0
                         val normalized = (rms * 5.5).toFloat().coerceIn(0.08f, 1f)
-                        onRmsLevel(normalized)
+                        onRmsLevel(sessionId, normalized)
+                    } else if (read < 0) {
+                        break
                     }
                 }
             } catch (_: Throwable) {
             } finally {
                 runCatching { audioRecord.stop() }
                 runCatching { audioRecord.release() }
-                onRmsLevel(0f)
+                onRmsLevel(sessionId, 0f)
             }
-        }, "VibePad-PcmRecorder").apply { start() }
 
-        return true
+            val callback = finishCallbacks.remove(sessionId)
+            if (callback != null) {
+                val rawBytes = localPcm.toByteArray()
+                val recorded = processAndTrim(rawBytes)
+                callback(recorded)
+            }
+        }
     }
 
-    fun stop(): RecordedAudio {
-        recording.set(false)
-        runCatching { workerThread?.join(500L) }
-        workerThread = null
-
-        val rawBytes = synchronized(pcmBuffer) {
-            val copy = pcmBuffer.toByteArray()
-            pcmBuffer.reset()
-            copy
+    /**
+     * Non-blocking finish: signals recording loop to exit within <=20ms, trims silence off-thread,
+     * and invokes onComplete on the audio worker thread.
+     */
+    fun finishSession(sessionId: Long, onComplete: (RecordedAudio) -> Unit) {
+        finishCallbacks[sessionId] = onComplete
+        activeSessionId.compareAndSet(sessionId, 0L)
+        // Safety tail task in case startSession had already exited before callback was registered
+        audioExecutor.execute {
+            deliverEmptyIfRequested(sessionId)
         }
+    }
 
+    /**
+     * Non-blocking cancel: immediately invalidates sessionId without waiting for hardware stop.
+     */
+    fun cancelSession(sessionId: Long) {
+        finishCallbacks.remove(sessionId)
+        activeSessionId.compareAndSet(sessionId, 0L)
+    }
+
+    fun release() {
+        activeSessionId.set(0L)
+        finishCallbacks.clear()
+        audioExecutor.shutdownNow()
+    }
+
+    private fun deliverEmptyIfRequested(sessionId: Long) {
+        val cb = finishCallbacks.remove(sessionId) ?: return
+        cb(RecordedAudio(ByteArray(0), FloatArray(0), SAMPLE_RATE))
+    }
+
+    private fun processAndTrim(rawBytes: ByteArray): RecordedAudio {
         val totalSamples = rawBytes.size / 2
         if (totalSamples == 0) {
             return RecordedAudio(ByteArray(0), FloatArray(0), SAMPLE_RATE)

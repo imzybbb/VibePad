@@ -40,7 +40,7 @@ HOST = "0.0.0.0"
 WS_PORT = 8765
 HTTP_NOTIFY_PORT = 8766
 UDP_DISCOVERY_PORT = 8767
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.6.1"
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "server_config.json"
@@ -80,7 +80,7 @@ DEFAULT_SERVER_CONFIG = {
     },
 }
 
-asr_lock = threading.RLock()  # RLock：is_active_asr_ready()/build_asr_status_payload() 会重入
+asr_lock = threading.RLock()
 sensevoice_recognizer = None
 whisper_model = None
 active_asr_engine = "sensevoice"

@@ -26,6 +26,7 @@ import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
 import com.vibepad.controller.model.DiscoveredHost
+import com.vibepad.controller.model.ModelDownloadState
 import com.vibepad.controller.model.ModelMirror
 import com.vibepad.controller.model.PcAsrEngine
 import com.vibepad.controller.model.PromptMacro
@@ -41,6 +42,7 @@ import com.vibepad.controller.util.HapticEngine
 import com.vibepad.controller.util.ImageCompressor
 import com.vibepad.controller.voice.LocalSenseVoiceEngine
 import com.vibepad.controller.voice.PcmAudioRecorder
+import com.vibepad.controller.voice.RecordedAudio
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,7 +92,11 @@ class VibeLinkService : Service() {
     private lateinit var recorder: PcmAudioRecorder
 
     private var pttTimerJob: Job? = null
+    private var transcribingTimeoutJob: Job? = null
     private var pttStartedAtMs: Long = 0L
+    private var pttSessionCounter: Long = 0L
+    @Volatile
+    private var activePttSessionId: Long = 0L
     private var scrollAccumulator = 0
     private var cursorAccumulator = 0
 
@@ -145,6 +151,13 @@ class VibeLinkService : Service() {
         lanClient = LanWebSocketClient(
             onStatusChanged = { status, latencyMs, asrInfo, notice ->
                 asrInfo?.engine?.let { prefs.pcAsrEngine = it }
+                val shouldResetTranscribing = status != LinkStatus.CONNECTED ||
+                    notice.contains("未识别") ||
+                    notice.contains("正在加载模型") ||
+                    notice.contains("失败")
+                if (shouldResetTranscribing) {
+                    transcribingTimeoutJob?.cancel()
+                }
                 _uiState.update {
                     it.copy(
                         lanStatus = status,
@@ -155,12 +168,14 @@ class VibeLinkService : Service() {
                         pcAsrStatusText = asrInfo?.statusText ?: if (status == LinkStatus.CONNECTED) it.pcAsrStatusText else "",
                         pcActiveApp = if (status == LinkStatus.CONNECTED) it.pcActiveApp else "",
                         pcActiveContext = if (status == LinkStatus.CONNECTED) it.pcActiveContext else "",
+                        isTranscribing = if (shouldResetTranscribing) false else it.isTranscribing,
                         statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
                     )
                 }
                 updateNotification()
             },
             onRemoteTranscript = { text ->
+                transcribingTimeoutJob?.cancel()
                 recordHistory(text, "电脑引擎")
                 _uiState.update {
                     it.copy(
@@ -192,9 +207,15 @@ class VibeLinkService : Service() {
         }
         localAsr.refreshInitialState()
 
-        recorder = PcmAudioRecorder { rms ->
-            _uiState.update { state ->
-                if (state.isPttActive) state.copy(audioLevel = rms) else state
+        recorder = PcmAudioRecorder { sessionId, rms ->
+            if (sessionId == activePttSessionId) {
+                _uiState.update { state ->
+                    if (state.isPttActive && sessionId == activePttSessionId) {
+                        state.copy(audioLevel = rms)
+                    } else {
+                        state
+                    }
+                }
             }
         }
 
@@ -640,7 +661,7 @@ class VibeLinkService : Service() {
 
     fun handlePttDown(hasMicPermission: Boolean): Boolean {
         val state = _uiState.value
-        if (state.isPttActive || state.isTranscribing) return false
+        if (state.isPttActive) return false
 
         val needsMic = when {
             state.voiceEngine == VoiceEngineMode.PC_HOTKEY -> false
@@ -653,7 +674,10 @@ class VibeLinkService : Service() {
             return false
         }
 
-        if (state.voiceEngine == VoiceEngineMode.PHONE_LOCAL && !localAsr.isModelDownloaded()) {
+        if (state.voiceEngine == VoiceEngineMode.PHONE_LOCAL &&
+            state.modelState != ModelDownloadState.READY &&
+            !localAsr.isModelDownloaded()
+        ) {
             _uiState.update { it.copy(statusNotice = "手机本地模型尚未下载，请点右上角设置下载（约 228 MB）") }
             return false
         }
@@ -663,11 +687,17 @@ class VibeLinkService : Service() {
             return false
         }
 
-        haptics.pttDown()
+        val sessionId = ++pttSessionCounter
+        activePttSessionId = sessionId
         pttStartedAtMs = System.currentTimeMillis()
+        transcribingTimeoutJob?.cancel()
+
+        // 0ms instant UI & haptic feedback before touching audio hardware
+        haptics.pttDown()
         _uiState.update {
             it.copy(
                 isPttActive = true,
+                isTranscribing = false,
                 pttDurationMs = 0L,
                 audioLevel = 0.25f,
                 transcriptPreview = ""
@@ -676,13 +706,20 @@ class VibeLinkService : Service() {
         startPttTimer(syntheticPulse = !needsMic)
 
         if (needsMic) {
-            val started = recorder.start()
-            if (!started) {
-                pttTimerJob?.cancel()
-                _uiState.update {
-                    it.copy(isPttActive = false, audioLevel = 0f, statusNotice = "无法打开手机麦克风，请检查录音权限")
+            recorder.startSession(sessionId) { failedSessionId ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    if (activePttSessionId == failedSessionId && _uiState.value.isPttActive) {
+                        activePttSessionId = 0L
+                        pttTimerJob?.cancel()
+                        _uiState.update {
+                            it.copy(
+                                isPttActive = false,
+                                audioLevel = 0f,
+                                statusNotice = "无法打开手机麦克风，请检查录音权限"
+                            )
+                        }
+                    }
                 }
-                return false
             }
         } else {
             sendHotkeyDown(state)
@@ -694,6 +731,11 @@ class VibeLinkService : Service() {
         val state = _uiState.value
         if (!state.isPttActive) return
 
+        val sessionId = activePttSessionId
+        activePttSessionId = 0L
+        val heldMs = System.currentTimeMillis() - pttStartedAtMs
+
+        // 0ms instant UI release so exit animation plays completely without stutter
         pttTimerJob?.cancel()
         _uiState.update { it.copy(isPttActive = false, audioLevel = 0f) }
 
@@ -705,7 +747,7 @@ class VibeLinkService : Service() {
 
         if (branch == PttGestureBranch.CANCEL) {
             haptics.reject()
-            if (usedMic) recorder.stop() else sendHotkeyUp(state)
+            if (usedMic) recorder.cancelSession(sessionId) else sendHotkeyUp(state)
             _uiState.update { it.copy(statusNotice = "已取消本次录音") }
             return
         }
@@ -716,25 +758,48 @@ class VibeLinkService : Service() {
             return
         }
 
-        val audio = recorder.stop()
-        if (audio.floatSamples.size < PcmAudioRecorder.SAMPLE_RATE / 4) {
+        // Fast accidental tap (< 250ms): cancel off-thread immediately and show notice
+        if (heldMs < 250L) {
+            recorder.cancelSession(sessionId)
             _uiState.update { it.copy(statusNotice = "说话时间过短") }
             return
         }
 
+        val voiceEngine = state.voiceEngine
         val effectiveAutoEnter = when (branch) {
             PttGestureBranch.SEND_ENTER -> true
             else -> state.autoEnterAfterVoice
         }
 
-        when (state.voiceEngine) {
+        recorder.finishSession(sessionId) { audio ->
+            scope.launch(Dispatchers.Main.immediate) {
+                handleRecordedAudio(audio, voiceEngine, effectiveAutoEnter)
+            }
+        }
+    }
+
+    private fun handleRecordedAudio(
+        audio: RecordedAudio,
+        voiceEngine: VoiceEngineMode,
+        effectiveAutoEnter: Boolean
+    ) {
+        if (audio.floatSamples.size < PcmAudioRecorder.SAMPLE_RATE / 4) {
+            if (!_uiState.value.isPttActive) {
+                _uiState.update { it.copy(statusNotice = "说话时间过短") }
+            }
+            return
+        }
+
+        when (voiceEngine) {
             VoiceEngineMode.PHONE_LOCAL -> {
                 _uiState.update { it.copy(isTranscribing = true, statusNotice = "手机端 SenseVoice 识别中") }
+                startTranscribingTimeout()
                 scope.launch(Dispatchers.Default) {
                     val t0 = System.currentTimeMillis()
                     val text = localAsr.transcribe(audio.floatSamples, audio.sampleRate)
                     val costMs = System.currentTimeMillis() - t0
                     scope.launch(Dispatchers.Main.immediate) {
+                        transcribingTimeoutJob?.cancel()
                         handleLocalTranscript(text, costMs, effectiveAutoEnter)
                     }
                 }
@@ -747,9 +812,21 @@ class VibeLinkService : Service() {
                     _uiState.update {
                         it.copy(isTranscribing = false, statusNotice = "局域网未连接，无法发送音频给电脑")
                     }
+                } else {
+                    startTranscribingTimeout()
                 }
             }
             VoiceEngineMode.PC_HOTKEY -> Unit
+        }
+    }
+
+    private fun startTranscribingTimeout() {
+        transcribingTimeoutJob?.cancel()
+        transcribingTimeoutJob = scope.launch {
+            delay(8000L)
+            if (_uiState.value.isTranscribing) {
+                _uiState.update { it.copy(isTranscribing = false) }
+            }
         }
     }
 
@@ -848,7 +925,7 @@ class VibeLinkService : Service() {
                     }
                     state.copy(pttDurationMs = elapsed, audioLevel = pulse)
                 }
-                delay(80L)
+                delay(50L)
             }
         }
     }
@@ -928,6 +1005,8 @@ class VibeLinkService : Service() {
         super.onDestroy()
         instance = null
         pttTimerJob?.cancel()
+        transcribingTimeoutJob?.cancel()
+        recorder.release()
         scope.cancel()
         localAsr.release()
         hidController.release()
