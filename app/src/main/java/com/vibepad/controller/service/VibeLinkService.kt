@@ -25,7 +25,9 @@ import com.vibepad.controller.model.DeckPage
 import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
+import com.vibepad.controller.model.DiscoveredHost
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PcAsrEngine
 import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.PttGestureBranch
 import com.vibepad.controller.model.TerminalAction
@@ -33,6 +35,7 @@ import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VibeUiState
 import com.vibepad.controller.model.VoiceEngineMode
 import com.vibepad.controller.model.VoiceHistoryItem
+import com.vibepad.controller.network.LanDiscoveryScanner
 import com.vibepad.controller.network.LanWebSocketClient
 import com.vibepad.controller.util.HapticEngine
 import com.vibepad.controller.util.ImageCompressor
@@ -101,6 +104,8 @@ class VibeLinkService : Service() {
             mode = prefs.mode,
             lanHost = prefs.lanHost,
             lanPort = prefs.lanPort,
+            lanAuthToken = prefs.lanAuthToken,
+            pcAsrEngine = prefs.pcAsrEngine,
             voiceEngine = prefs.voiceEngine,
             hotkeyTarget = prefs.hotkeyTarget,
             hidExperimentalGbk = prefs.hidExperimentalGbk,
@@ -138,12 +143,16 @@ class VibeLinkService : Service() {
         }
 
         lanClient = LanWebSocketClient(
-            onStatusChanged = { status, latencyMs, pcAsrReady, notice ->
+            onStatusChanged = { status, latencyMs, asrInfo, notice ->
+                asrInfo?.engine?.let { prefs.pcAsrEngine = it }
                 _uiState.update {
                     it.copy(
                         lanStatus = status,
                         lanLatencyMs = latencyMs ?: if (status == LinkStatus.CONNECTED) it.lanLatencyMs else null,
-                        pcAsrReady = pcAsrReady ?: if (status == LinkStatus.CONNECTED) it.pcAsrReady else false,
+                        pcAsrReady = asrInfo?.ready ?: if (status == LinkStatus.CONNECTED) it.pcAsrReady else false,
+                        pcAsrEngine = asrInfo?.engine ?: it.pcAsrEngine,
+                        pcWhisperAvailable = asrInfo?.whisperAvailable ?: if (status == LinkStatus.CONNECTED) it.pcWhisperAvailable else false,
+                        pcAsrStatusText = asrInfo?.statusText ?: if (status == LinkStatus.CONNECTED) it.pcAsrStatusText else "",
                         pcActiveApp = if (status == LinkStatus.CONNECTED) it.pcActiveApp else "",
                         pcActiveContext = if (status == LinkStatus.CONNECTED) it.pcActiveContext else "",
                         statusNotice = if (notice.isNotEmpty()) notice else it.statusNotice
@@ -190,7 +199,7 @@ class VibeLinkService : Service() {
         }
 
         if (prefs.lanAutoConnect && prefs.lanHost.isNotBlank()) {
-            lanClient.connect(prefs.lanHost, prefs.lanPort)
+            lanClient.connect(prefs.lanHost, prefs.lanPort, prefs.lanAuthToken)
         }
     }
 
@@ -224,12 +233,46 @@ class VibeLinkService : Service() {
     fun connectBtHost(address: String) = hidController.connectHost(address)
     fun disconnectBt() = hidController.disconnectHost()
 
-    fun connectLan(host: String, port: Int) {
-        prefs.lanHost = host
+    fun connectLan(host: String, port: Int, token: String = _uiState.value.lanAuthToken) {
+        val cleanHost = host.trim()
+        val cleanToken = token.trim()
+        prefs.lanHost = cleanHost
         prefs.lanPort = port
+        prefs.lanAuthToken = cleanToken
         prefs.lanAutoConnect = true
-        _uiState.update { it.copy(lanHost = host, lanPort = port) }
-        lanClient.connect(host, port)
+        _uiState.update { it.copy(lanHost = cleanHost, lanPort = port, lanAuthToken = cleanToken) }
+        lanClient.connect(cleanHost, port, cleanToken)
+    }
+
+    fun scanLanHosts() {
+        if (_uiState.value.isScanningLan) return
+        _uiState.update { it.copy(isScanningLan = true) }
+        scope.launch(Dispatchers.IO) {
+            val hosts = LanDiscoveryScanner.scan(1200)
+            scope.launch(Dispatchers.Main.immediate) {
+                _uiState.update {
+                    it.copy(
+                        isScanningLan = false,
+                        discoveredHosts = hosts,
+                        statusNotice = if (hosts.isEmpty()) "未在局域网发现运行中的 VibePad 电脑端" else "发现 ${hosts.size} 台在线电脑"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setPcAsrEngine(engine: PcAsrEngine) {
+        prefs.pcAsrEngine = engine
+        _uiState.update {
+            it.copy(
+                pcAsrEngine = engine,
+                pcAsrStatusText = "正在切换至 ${engine.label}"
+            )
+        }
+        val sent = lanClient.sendSetPcEngine(engine)
+        if (!sent) {
+            _uiState.update { it.copy(statusNotice = "请先连接局域网桌面服务再切换电脑端引擎") }
+        }
     }
 
     fun disconnectLan() {

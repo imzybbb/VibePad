@@ -51,6 +51,7 @@ import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
 import com.vibepad.controller.model.ModelDownloadState
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PcAsrEngine
 import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VoiceHistoryItem
@@ -74,7 +75,9 @@ fun SettingsBottomSheet(
     onRequestBtDiscoverable: () -> Unit,
     onConnectBtHost: (BondedHost) -> Unit,
     onDisconnectBt: () -> Unit,
-    onConnectLan: (String, Int) -> Unit,
+    onConnectLan: (String, Int, String) -> Unit,
+    onScanLanHosts: () -> Unit,
+    onPcAsrEngineChange: (PcAsrEngine) -> Unit,
     onDisconnectLan: () -> Unit,
     onVoiceEngineChange: (VoiceEngineMode) -> Unit,
     onHotkeyTargetChange: (HotkeyTarget) -> Unit,
@@ -101,6 +104,7 @@ fun SettingsBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var hostInput by remember(state.lanHost) { mutableStateOf(state.lanHost) }
     var portInput by remember(state.lanPort) { mutableStateOf(state.lanPort.toString()) }
+    var tokenInput by remember(state.lanAuthToken) { mutableStateOf(state.lanAuthToken) }
     var editingSlotIndex by remember { mutableStateOf<Int?>(null) }
     var editingMacroIndex by remember { mutableStateOf<Int?>(null) }
     var macroTitleDraft by remember { mutableStateOf("") }
@@ -241,7 +245,68 @@ fun SettingsBottomSheet(
                         }
                     }
                 } else {
-                    SectionLabel("局域网桌面服务（默认 192.168.1.100:8765）")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionLabel("局域网桌面服务")
+                        Text(
+                            text = if (state.isScanningLan) "扫描中..." else "扫描局域网电脑",
+                            style = VibeTypography.MicroLabel.copy(
+                                color = if (state.isScanningLan) VibeColors.TextTertiary else VibeColors.Accent
+                            ),
+                            modifier = Modifier.clickable(enabled = !state.isScanningLan, onClick = onScanLanHosts)
+                        )
+                    }
+
+                    if (state.discoveredHosts.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)) {
+                            state.discoveredHosts.forEach { host ->
+                                val isCurrent = state.lanStatus == LinkStatus.CONNECTED &&
+                                    state.lanHost == host.ip && state.lanPort == host.port
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(VibeRadius.Control))
+                                        .background(if (isCurrent) VibeColors.AccentSurface else VibeColors.ElevatedL2)
+                                        .border(
+                                            1.dp,
+                                            if (isCurrent) VibeColors.Accent else VibeColors.Hairline,
+                                            RoundedCornerShape(VibeRadius.Control)
+                                        )
+                                        .clickable {
+                                            hostInput = host.ip
+                                            portInput = host.port.toString()
+                                            if (!host.authRequired || tokenInput.isNotBlank()) {
+                                                onConnectLan(host.ip, host.port, tokenInput)
+                                            }
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = if (host.authRequired) "${host.name} · 需密码" else host.name,
+                                            style = VibeTypography.CardTitle
+                                        )
+                                        Text(
+                                            text = "${host.ip}:${host.port} · ${host.asrEngine}",
+                                            style = VibeTypography.MonoBadge
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isCurrent) "已连" else "点选连接",
+                                        style = VibeTypography.MicroLabel.copy(
+                                            color = if (isCurrent) VibeColors.SemanticPositive else VibeColors.Accent
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
@@ -260,6 +325,13 @@ fun SettingsBottomSheet(
                         )
                     }
 
+                    DarkInputField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        placeholder = "连接密码（可选，电脑端未设则留空）",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
                     val connected = state.lanStatus == LinkStatus.CONNECTED
                     ActionPillButton(
                         text = if (connected) "断开局域网连接" else "连接桌面端",
@@ -268,7 +340,7 @@ fun SettingsBottomSheet(
                             if (connected) {
                                 onDisconnectLan()
                             } else {
-                                onConnectLan(hostInput, portInput.toIntOrNull() ?: 8765)
+                                onConnectLan(hostInput, portInput.toIntOrNull() ?: 8765, tokenInput)
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -473,7 +545,7 @@ fun SettingsBottomSheet(
                     )
                     ToggleRow(
                         title = "Agent 完工震动提醒",
-                        subtitle = "通过电脑本机 POST http://127.0.0.1:8766/notify 触发手机强震",
+                        subtitle = "自动转发 Windows 通知中心（键鼠空闲触发）与 8766 接口",
                         checked = state.agentAlertEnabled,
                         onCheckedChange = onAgentAlertChange
                     )
@@ -657,6 +729,67 @@ fun SettingsBottomSheet(
                                     style = VibeTypography.MonoBadge.copy(
                                         color = if (state.pcAsrReady) VibeColors.SemanticPositive else VibeColors.SemanticWarning
                                     )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (state.voiceEngine == VoiceEngineMode.PC_LOCAL && state.mode == ConnectionMode.LAN_WS) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SectionLabel("电脑端推理后端")
+                        if (state.pcAsrStatusText.isNotBlank()) {
+                            Text(
+                                text = state.pcAsrStatusText,
+                                style = VibeTypography.MonoBadge.copy(
+                                    color = if (state.pcAsrReady) VibeColors.SemanticPositive else VibeColors.SemanticWarning
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(VibeSpacing.Tight)
+                    ) {
+                        PcAsrEngine.entries.forEach { backend ->
+                            val active = state.pcAsrEngine == backend
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(VibeRadius.Control))
+                                    .background(if (active) VibeColors.AccentSurface else VibeColors.ElevatedL2)
+                                    .border(
+                                        1.dp,
+                                        if (active) VibeColors.Accent else Color.Transparent,
+                                        RoundedCornerShape(VibeRadius.Control)
+                                    )
+                                    .clickable { onPcAsrEngineChange(backend) }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = backend.label,
+                                    style = VibeTypography.Body.copy(
+                                        color = if (active) VibeColors.TextPrimary else VibeColors.TextSecondary
+                                    ),
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = if (backend == PcAsrEngine.WHISPER_GPU && state.lanStatus == LinkStatus.CONNECTED && !state.pcWhisperAvailable) {
+                                        "需运行 install-whisper-gpu.bat"
+                                    } else {
+                                        backend.desc
+                                    },
+                                    style = VibeTypography.MicroLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }

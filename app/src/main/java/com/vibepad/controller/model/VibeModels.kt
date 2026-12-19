@@ -5,6 +5,24 @@ enum class ConnectionMode(val label: String) {
     LAN_WS("局域网")
 }
 
+enum class PcAsrEngine(val id: String, val label: String, val desc: String) {
+    SENSEVOICE("sensevoice", "SenseVoice CPU", "低占用极速响应 · 无需独显"),
+    WHISPER_GPU("whisper_gpu", "Whisper v3-Turbo", "RTX 独显高精度中英混说 + 术语引导");
+
+    companion object {
+        fun fromId(id: String?): PcAsrEngine = entries.firstOrNull { it.id == id } ?: SENSEVOICE
+    }
+}
+
+data class DiscoveredHost(
+    val name: String,
+    val ip: String,
+    val port: Int,
+    val version: String,
+    val authRequired: Boolean,
+    val asrEngine: String
+)
+
 enum class VoiceEngineMode(val label: String, val desc: String) {
     PHONE_LOCAL("手机本地引擎", "端侧 SenseVoice 离线转写后传文字"),
     PC_LOCAL("电脑本地引擎", "手机录音推流至电脑 SenseVoice 识别"),
@@ -206,8 +224,14 @@ data class VibeUiState(
     val lanStatus: LinkStatus = LinkStatus.DISCONNECTED,
     val lanHost: String = "192.168.1.100",
     val lanPort: Int = 8765,
+    val lanAuthToken: String = "",
     val lanLatencyMs: Int? = null,
+    val discoveredHosts: List<DiscoveredHost> = emptyList(),
+    val isScanningLan: Boolean = false,
     val pcAsrReady: Boolean = false,
+    val pcAsrEngine: PcAsrEngine = PcAsrEngine.SENSEVOICE,
+    val pcWhisperAvailable: Boolean = false,
+    val pcAsrStatusText: String = "",
     val pcActiveApp: String = "",
     val pcActiveContext: String = "",
     val voiceEngine: VoiceEngineMode = VoiceEngineMode.PC_LOCAL,

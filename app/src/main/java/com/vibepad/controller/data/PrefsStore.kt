@@ -6,6 +6,7 @@ import com.vibepad.controller.model.DeckLayoutSize
 import com.vibepad.controller.model.HotkeyTarget
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.ModelMirror
+import com.vibepad.controller.model.PcAsrEngine
 import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.VibeAction
 import com.vibepad.controller.model.VoiceEngineMode
@@ -34,6 +35,14 @@ class PrefsStore(context: Context) {
     var lanPort: Int
         get() = prefs.getInt("lan_port", DEFAULT_LAN_PORT)
         set(value) = prefs.edit().putInt("lan_port", value).apply()
+
+    var lanAuthToken: String
+        get() = prefs.getString("lan_auth_token", "") ?: ""
+        set(value) = prefs.edit().putString("lan_auth_token", value.trim()).apply()
+
+    var pcAsrEngine: PcAsrEngine
+        get() = PcAsrEngine.fromId(prefs.getString("pc_asr_engine", PcAsrEngine.SENSEVOICE.id))
+        set(value) = prefs.edit().putString("pc_asr_engine", value.id).apply()
 
     var lanAutoConnect: Boolean
         get() = prefs.getBoolean("lan_auto_connect", false)

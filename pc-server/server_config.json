@@ -1,0 +1,42 @@
+{
+  "asr_engine": "sensevoice",
+  "sensevoice": {
+    "language": "zh",
+    "num_threads": 4
+  },
+  "whisper_gpu": {
+    "model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+    "fallback_model": "large-v3-turbo",
+    "device": "cuda",
+    "compute_type": "float16",
+    "language": "zh",
+    "beam_size": 2,
+    "vad_filter": false,
+    "hf_mirror": "https://hf-mirror.com",
+    "initial_prompt": "以下是中文和英文混合的编程开发语音，包含常见术语：流式、解耦、轮询、剪贴板、独显、热词、WebSocket、API、GitHub、Cursor、VS Code、Antigravity、Python、Kotlin、Compose、SenseVoice、Whisper。"
+  },
+  "security": {
+    "auth_token": ""
+  },
+  "notification_monitor": {
+    "enabled": true,
+    "idle_threshold_sec": 15,
+    "app_whitelist": [
+      "antigravity",
+      "code",
+      "vscode",
+      "cursor",
+      "windowsterminal",
+      "powershell",
+      "pwsh",
+      "chrome",
+      "msedge",
+      "firefox",
+      "claude",
+      "chatgpt",
+      "gemini",
+      "windsurf",
+      "trae"
+    ]
+  }
+}

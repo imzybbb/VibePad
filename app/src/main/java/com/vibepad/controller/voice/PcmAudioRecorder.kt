@@ -21,6 +21,9 @@ class PcmAudioRecorder(
 ) {
     companion object {
         const val SAMPLE_RATE = 16000
+        private const val FRAME_SAMPLES = 320 // 20ms at 16kHz
+        private const val PAD_FRAMES = 8      // 160ms padding before/after speech
+        private const val SPEECH_RMS_THRESHOLD = 0.012f
     }
 
     private val recording = AtomicBoolean(false)
@@ -93,18 +96,70 @@ class PcmAudioRecorder(
         runCatching { workerThread?.join(500L) }
         workerThread = null
 
-        val bytes = synchronized(pcmBuffer) {
+        val rawBytes = synchronized(pcmBuffer) {
             val copy = pcmBuffer.toByteArray()
             pcmBuffer.reset()
             copy
         }
 
-        val sampleCount = bytes.size / 2
-        val floats = FloatArray(sampleCount)
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        for (i in 0 until sampleCount) {
-            floats[i] = bb.short / 32768.0f
+        val totalSamples = rawBytes.size / 2
+        if (totalSamples == 0) {
+            return RecordedAudio(ByteArray(0), FloatArray(0), SAMPLE_RATE)
         }
-        return RecordedAudio(bytes, floats, SAMPLE_RATE)
+
+        val fullFloats = FloatArray(totalSamples)
+        val bb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until totalSamples) {
+            fullFloats[i] = bb.short / 32768.0f
+        }
+
+        val (startSample, endSample) = findSpeechBounds(fullFloats)
+        val trimmedFloats = if (startSample > 0 || endSample < totalSamples) {
+            fullFloats.copyOfRange(startSample, endSample)
+        } else {
+            fullFloats
+        }
+        val trimmedBytes = if (startSample > 0 || endSample < totalSamples) {
+            rawBytes.copyOfRange(startSample * 2, endSample * 2)
+        } else {
+            rawBytes
+        }
+
+        return RecordedAudio(trimmedBytes, trimmedFloats, SAMPLE_RATE)
+    }
+
+    private fun findSpeechBounds(samples: FloatArray): Pair<Int, Int> {
+        val totalFrames = samples.size / FRAME_SAMPLES
+        if (totalFrames <= PAD_FRAMES * 2 + 2) return 0 to samples.size
+
+        var firstSpeech = -1
+        var lastSpeech = -1
+        for (frame in 0 until totalFrames) {
+            val offset = frame * FRAME_SAMPLES
+            var sumSq = 0.0
+            for (i in 0 until FRAME_SAMPLES) {
+                val v = samples[offset + i].toDouble()
+                sumSq += v * v
+            }
+            val rms = sqrt(sumSq / FRAME_SAMPLES).toFloat()
+            if (rms >= SPEECH_RMS_THRESHOLD) {
+                if (firstSpeech == -1) firstSpeech = frame
+                lastSpeech = frame
+            }
+        }
+
+        if (firstSpeech == -1 || lastSpeech == -1) {
+            return 0 to samples.size
+        }
+
+        val startFrame = (firstSpeech - PAD_FRAMES).coerceAtLeast(0)
+        val endFrame = (lastSpeech + PAD_FRAMES + 1).coerceAtMost(totalFrames)
+        val startSample = startFrame * FRAME_SAMPLES
+        val endSample = (endFrame * FRAME_SAMPLES).coerceAtMost(samples.size)
+        return if (endSample - startSample >= SAMPLE_RATE / 4) {
+            startSample to endSample
+        } else {
+            0 to samples.size
+        }
     }
 }

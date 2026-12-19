@@ -57,6 +57,7 @@ import com.vibepad.controller.model.DeckLayoutSize
 import com.vibepad.controller.model.DeckPage
 import com.vibepad.controller.model.IdePreset
 import com.vibepad.controller.model.LinkStatus
+import com.vibepad.controller.model.PcAsrEngine
 import com.vibepad.controller.model.PromptMacro
 import com.vibepad.controller.model.PttGestureBranch
 import com.vibepad.controller.model.TerminalAction
@@ -1079,7 +1080,7 @@ private fun PrimaryThumbDeck(
                     state.isPttActive && activeBranch == PttGestureBranch.CANCEL -> "上滑取消"
                     state.isPttActive && activeBranch == PttGestureBranch.SEND_ENTER -> "右滑直发"
                     state.voiceEngine == VoiceEngineMode.PHONE_LOCAL -> "端侧 SenseVoice"
-                    state.voiceEngine == VoiceEngineMode.PC_LOCAL -> "电脑 SenseVoice"
+                    state.voiceEngine == VoiceEngineMode.PC_LOCAL -> if (state.pcAsrEngine == PcAsrEngine.WHISPER_GPU) "Whisper GPU" else "电脑 SenseVoice"
                     else -> state.hotkeyTarget.label
                 }
                 Text(
