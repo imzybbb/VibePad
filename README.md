@@ -49,6 +49,7 @@ VibePad 由两块组成：
 - 图片粘贴（v1.5）：收到 `image_paste` 后将图片写入 Windows 原生 CF_DIB 剪贴板并自动 Ctrl+V 粘贴。
 - 窗口感知（v1.5）：每 0.6s 轮询当前前台窗口标题/进程，向手机推送 `window_context`。
 - 双推理引擎（v1.6）：`server_config.json` 的 `asr_engine` 为 `sensevoice`（默认，CPU/zh/4 线程）或 `whisper_gpu`（faster-whisper large-v3-turbo，CUDA 12 / cuDNN 9 float16）。
+- 面板双引擎（v1.6）：启动面板里「当前引擎」下拉可自由切换 SenseVoice / Whisper GPU（写入 `server_config.json` 并自动重启服务）；Whisper 区有「安装依赖」「下载模型」按钮，状态徽章显示 未安装/未下载模型/已就绪。
 - 通知中心监听（v1.6）：只读监测 Windows 通知中心数据库 `wpndatabase.db`，命中 `server_config.json` 的 `notification_monitor.app_whitelist` 且电脑键鼠空闲超过 15 秒时自动通知手机；8766 `/notify` 接口继续保留。
 - UDP 自动发现（v1.6）：监听 UDP 8767，响应局域网内手机的扫描请求（返回主机名/端口/版本）。
 - 可选连接密码（v1.6）：`server_config.json` 的 `security.auth_token`，空 = 免密。

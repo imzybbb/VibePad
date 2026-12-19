@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import ctypes
+import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -14,7 +17,7 @@ from pathlib import Path
 from PyQt6.QtCore import QEvent, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QProgressBar,
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QProgressBar,
     QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
@@ -52,6 +55,11 @@ FILES = [
     ("tokens.txt", TOKENS_FILE, 10_000),
     ("model.int8.onnx", MODEL_FILE, 100_000_000),
 ]
+
+CONFIG_FILE = SERVER_DIR / "server_config.json"
+GPU_REQS = SERVER_DIR / "requirements-gpu.txt"
+HF_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
+WHISPER_DEFAULT_REPO = "deepdml/faster-whisper-large-v3-turbo-ct2"
 
 # ── 中性炭黑阶 + 单主色（90 / 8 / 2）──────────────────────────────
 BG = "#0E0E0F"
@@ -164,6 +172,41 @@ def model_ready() -> bool:
     try:
         return MODEL_FILE.exists() and MODEL_FILE.stat().st_size >= 100_000_000 and \
             TOKENS_FILE.exists() and TOKENS_FILE.stat().st_size >= 10_000
+    except OSError:
+        return False
+
+
+def read_server_cfg() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def write_asr_engine(engine: str) -> bool:
+    try:
+        cfg = read_server_cfg()
+        cfg["asr_engine"] = engine
+        CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def whisper_repo_id() -> str:
+    return str((read_server_cfg().get("whisper_gpu") or {}).get("model") or WHISPER_DEFAULT_REPO)
+
+
+def whisper_deps_ready() -> bool:
+    return (SERVER_DIR / ".venv" / "Lib" / "site-packages" / "faster_whisper").exists()
+
+
+def whisper_model_ready() -> bool:
+    try:
+        d = HF_CACHE / ("models--" + whisper_repo_id().replace("/", "--"))
+        if not d.exists():
+            return False
+        return any(f.stat().st_size > 100_000_000 for f in d.rglob("*.bin"))
     except OSError:
         return False
 
@@ -380,6 +423,37 @@ class DownloadWorker(QThread):
         part.replace(dest)
 
 
+class CommandWorker(QThread):
+    """后台跑一条命令，把输出逐行写进日志"""
+    message = pyqtSignal(str)
+    finished_ok = pyqtSignal(bool, str)
+
+    def __init__(self, argv: list[str], env_extra: dict | None = None):
+        super().__init__()
+        self.argv = argv
+        self.env_extra = env_extra or {}
+
+    def run(self):
+        try:
+            env = dict(os.environ)
+            env.update(self.env_extra)
+            env.setdefault("PYTHONUNBUFFERED", "1")
+            proc = subprocess.Popen(
+                self.argv, cwd=str(SERVER_DIR), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                errors="replace", creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    self.message.emit(line)
+            rc = proc.wait()
+            self.finished_ok.emit(rc == 0, "" if rc == 0 else f"退出码 {rc}")
+        except Exception as e:  # noqa: BLE001
+            self.finished_ok.emit(False, str(e))
+
+
 class Panel(QWidget):
     def __init__(self):
         super().__init__()
@@ -392,6 +466,7 @@ class Panel(QWidget):
         self.ctl = ServerController()
         self._running = False
         self._worker: DownloadWorker | None = None
+        self._cmd_worker: CommandWorker | None = None
         self._tray_hint_shown = False
 
         root = QVBoxLayout(self)
@@ -473,6 +548,17 @@ class Panel(QWidget):
         erow.addWidget(self.badge)
         v2.addLayout(erow)
 
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        srow.addWidget(lbl("当前引擎", sf(12), TXT2))
+        srow.addStretch(1)
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItem("SenseVoice (CPU)", "sensevoice")
+        self.engine_combo.addItem("Whisper v3-Turbo (GPU)", "whisper_gpu")
+        self.engine_combo.setFixedHeight(30)
+        srow.addWidget(self.engine_combo)
+        v2.addLayout(srow)
+
         v2.addWidget(lbl("SenseVoice int8 · 约 228 MB · 离线识别，数据不出本机", sf(12), TXT3))
 
         self.bar = QProgressBar()
@@ -506,6 +592,40 @@ class Panel(QWidget):
         v2.addLayout(ebrow)
 
         v2.addWidget(lbl("镜像 hf-mirror.com，失败自动换源，支持断点续传", sf(12), TXT3))
+
+        # ── Whisper v3-Turbo GPU（第二个引擎）──
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background: #2A2A30; border: none;")
+        v2.addWidget(divider)
+
+        wrow = QHBoxLayout()
+        wrow.setSpacing(8)
+        wrow.addWidget(lbl("Whisper v3-Turbo GPU", sf(15, QFont.Weight.Medium)))
+        wrow.addStretch(1)
+        self.w_badge = lbl("未安装", sf(12, QFont.Weight.Medium), WARN)
+        self.w_badge.setStyleSheet(
+            f"color: {WARN}; background: rgba(229,181,103,0.12); border-radius: 6px; padding: 2px 8px;"
+        )
+        wrow.addWidget(self.w_badge)
+        v2.addLayout(wrow)
+
+        v2.addWidget(lbl("Faster-Whisper · 约 1.5 GB · CUDA 12 / cuDNN 9 · 需 NVIDIA 显卡", sf(12), TXT3))
+
+        wbrow = QHBoxLayout()
+        wbrow.setSpacing(8)
+        self.w_deps_btn = QPushButton("安装依赖")
+        self.w_deps_btn.setObjectName("ghost")
+        self.w_deps_btn.setFixedHeight(40)
+        self.w_deps_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.w_model_btn = QPushButton("下载模型")
+        self.w_model_btn.setObjectName("ghost")
+        self.w_model_btn.setFixedHeight(40)
+        self.w_model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        wbrow.addWidget(self.w_deps_btn, 1)
+        wbrow.addWidget(self.w_model_btn, 1)
+        v2.addLayout(wbrow)
+
         root.addWidget(c2)
 
         # ── 日志卡 ────────────────────────────────────────────
@@ -534,6 +654,9 @@ class Panel(QWidget):
         self.stop_btn.clicked.connect(self._on_stop)
         self.dl_btn.clicked.connect(self._on_download)
         self.dir_btn.clicked.connect(self._open_dir)
+        self.w_deps_btn.clicked.connect(self._on_whisper_deps)
+        self.w_model_btn.clicked.connect(self._on_whisper_model)
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_picked)
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
@@ -696,6 +819,36 @@ class Panel(QWidget):
         self.dl_btn.setEnabled((not busy) and (not ready))
         self.dir_btn.setEnabled(True)
 
+        # Whisper GPU 状态
+        cmd_busy = self._cmd_worker is not None and self._cmd_worker.isRunning()
+        deps = whisper_deps_ready()
+        wready = whisper_model_ready()
+        if not deps:
+            wtxt, wcolor = "未安装", WARN
+        elif not wready:
+            wtxt, wcolor = "未下载模型", WARN
+        else:
+            wtxt, wcolor = "已就绪", OK
+        self.w_badge.setText(wtxt)
+        if wcolor == OK:
+            self.w_badge.setStyleSheet(
+                f"color: {OK}; background: rgba(52,211,153,0.12); border-radius: 6px; padding: 2px 8px;"
+            )
+        else:
+            self.w_badge.setStyleSheet(
+                f"color: {WARN}; background: rgba(229,181,103,0.12); border-radius: 6px; padding: 2px 8px;"
+            )
+        self.w_deps_btn.setText("已安装" if deps else "安装依赖")
+        self.w_deps_btn.setEnabled((not deps) and not cmd_busy and not busy)
+        self.w_model_btn.setText("已下载" if wready else "下载模型")
+        self.w_model_btn.setEnabled(deps and (not wready) and not cmd_busy and not busy)
+
+        eng = str(read_server_cfg().get("asr_engine", "sensevoice"))
+        idx = 1 if eng == "whisper_gpu" else 0
+        self.engine_combo.blockSignals(True)
+        self.engine_combo.setCurrentIndex(idx)
+        self.engine_combo.blockSignals(False)
+
     # ── 下载 ──────────────────────────────────────────────────
     def _on_download(self):
         if self._worker is not None and self._worker.isRunning():
@@ -731,6 +884,63 @@ class Panel(QWidget):
         if not ok:
             self.pct_lbl.setText("0%")
             self.size_lbl.setText(f"0.0 / {MODEL_MB} MB")
+
+    # ── v1.6 双引擎 ────────────────────────────────────────────
+    def _on_engine_picked(self, _idx: int = 0):
+        engine = self.engine_combo.currentData()
+        if engine not in ("sensevoice", "whisper_gpu"):
+            return
+        if not write_asr_engine(engine):
+            self._append_log("写入 server_config.json 失败")
+            return
+        name = "Whisper v3-Turbo GPU" if engine == "whisper_gpu" else "SenseVoice CPU"
+        self._append_log(f"已切换引擎：{name}")
+        if port_open():
+            self._append_log("重启服务使引擎生效…")
+            self._on_stop()
+            self._on_start()
+        self._refresh_engine_ui()
+
+    def _run_cmd(self, argv: list[str], env_extra: dict | None, done_text: str):
+        if self._cmd_worker is not None and self._cmd_worker.isRunning():
+            return
+        self._cmd_worker = CommandWorker(argv, env_extra)
+        self._cmd_worker.message.connect(self._append_log)
+        self._cmd_worker.finished_ok.connect(
+            lambda ok, msg: self._on_cmd_done(ok, msg, done_text))
+        self._cmd_worker.start()
+        self._refresh_engine_ui()
+
+    def _on_cmd_done(self, ok: bool, msg: str, done_text: str):
+        if ok:
+            self._append_log(done_text)
+        else:
+            self._append_log(f"失败：{msg}")
+        self._cmd_worker = None
+        self._refresh_engine_ui()
+
+    def _on_whisper_deps(self):
+        if not GPU_REQS.exists():
+            self._append_log("找不到 requirements-gpu.txt")
+            return
+        pip_exe = SERVER_DIR / ".venv" / "Scripts" / "pip.exe"
+        if pip_exe.exists():
+            argv = [str(pip_exe), "install", "-r", str(GPU_REQS)]
+        else:
+            uv = shutil.which("uv")
+            if uv:
+                argv = [uv, "pip", "install", "-r", str(GPU_REQS), "--python", str(VENV_PY)]
+            else:
+                argv = [str(VENV_PY), "-m", "pip", "install", "-r", str(GPU_REQS)]
+        self._append_log("开始安装 Whisper GPU 依赖（faster-whisper + CUDA 12/cuDNN 9 wheels）…")
+        self._run_cmd(argv, None, "Whisper GPU 依赖安装完成")
+
+    def _on_whisper_model(self):
+        repo = whisper_repo_id()
+        code = "from huggingface_hub import snapshot_download; snapshot_download(%r)" % repo
+        mirror = str((read_server_cfg().get("whisper_gpu") or {}).get("hf_mirror") or "https://hf-mirror.com")
+        self._append_log(f"开始下载 Whisper 模型 {repo}（约 1.5 GB，hf-mirror）…")
+        self._run_cmd([str(VENV_PY), "-c", code], {"HF_ENDPOINT": mirror}, "Whisper 模型下载完成")
 
     def _open_dir(self):
         target = MODEL_DIR if MODEL_DIR.exists() else SERVER_DIR
