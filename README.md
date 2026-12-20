@@ -192,4 +192,4 @@ WebSocket：`ws://<PC_IP>:8765/ws`（`max_size = 20MB`）。消息为 JSON：
 
 ## 许可
 
-[MIT](LICENSE)
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
